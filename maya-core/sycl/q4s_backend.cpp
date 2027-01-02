@@ -1220,6 +1220,11 @@ class q4s_ops final : public q4s_ops_base {
                 q4s_hc_up_mix_q4k(q, a.mix);
                 return;
             }
+            if (l.mode.any_fast && q4s_hc_up_mix_q6k_supported(a.mix)) {
+                ensure_decode_fast_checked(l.dev);
+                q4s_hc_up_mix_q6k(q, a.mix);
+                return;
+            }
             ensure_hc_checked(l.dev);
             q4s_hc_up_mix(q, a.mix);
         });
@@ -1462,6 +1467,134 @@ class q4s_ops final : public q4s_ops_base {
             }
             return true;
         }
+        // Non-FITQ XMX grouped MoE prefill fast path: skips q4fb_moe_x copy (reads cur directly via x_div = k0),
+        // converts x -> x16 and runs slab_prep once across gate + up, and fuses SwiGLU in-place for split gate/up.
+        sycl::queue & q = queue(l);
+        if (l.mode.prompt_fast && !l.mode.verify_window && gemm_env() != 1 && q4s_xmx_ready(q) &&
+            e.T > 8 && e.k0 > 0 && e.k_il == e.k0 && e.n_tiles > 0 && e.n_expert > 0 &&
+            e.bucket != nullptr && e.tiles != nullptr && e.cur != nullptr && e.act != nullptr && e.n_ff > 0 &&
+            static_cast<int64_t>(e.T) * static_cast<int64_t>(e.k_il) <= INT32_MAX &&
+            e.T * e.k_il >= q4s_xmx_moe_min_t(q) &&
+            q4s_slm_fits(q, (size_t) 8u * 128u * sizeof(float) + 128u)) {
+            const bool    mr    = q4a_moe_merged(e);
+            const int32_t slots = e.T * e.k_il;
+            const size_t  l2    = gpu_caps(l.dev).l2_bytes;
+            const bool    rec   = is_recording(l);
+            if (!mr && e.gate.type != q4::T_FITQ && e.up.type != q4::T_FITQ &&
+                e.gate.type != q4::T_I8G128 && e.up.type != q4::T_I8G128 &&
+                e.lda >= e.n_ff && e.gate.n_in > 0 && e.ldx >= e.gate.n_in &&
+                e.gate.n_in == e.up.n_in && e.gate.n_out == e.n_ff && e.up.n_out == e.n_ff &&
+                q4s_gemm_supported(e.gate.type) && q4s_gemm_supported(e.up.type)) {
+                const bool disjoint = !q4s_matrix_2d_overlap(e.cur, (size_t) e.T, (size_t) e.gate.n_in,
+                                                             (size_t) e.ldx, sizeof(float), e.act, (size_t) slots,
+                                                             (size_t) e.n_ff, (size_t) e.lda, sizeof(float));
+                q4a_mm gm_g{};
+                gm_g.w           = e.gate;
+                gm_g.x           = e.cur;
+                gm_g.ldx         = e.ldx;
+                gm_g.y           = e.act;
+                gm_g.ldy         = e.lda;
+                gm_g.T           = slots;
+                gm_g.epi         = (e.gate.scale != 1.0f && e.gate.type != q4::T_F8_E4M3) ? q4_epi_scale : q4_epi_none;
+                gm_g.alpha       = e.gate.scale;
+                gm_g.cols        = e.bucket;
+                gm_g.tiles       = e.tiles;
+                gm_g.n_tiles     = e.n_tiles;
+                gm_g.max_experts = e.n_expert;
+                gm_g.max_slots   = e.T * e.k0;
+                q4a_mm gm_u      = gm_g;
+                gm_u.w           = e.up;
+                gm_u.epi         = (e.up.scale != 1.0f && e.up.type != q4::T_F8_E4M3) ? q4_epi_scale : q4_epi_none;
+                gm_u.alpha       = e.up.scale;
+                const size_t need     = std::max(q4s_xmx_pf_tc_bytes(gm_g, e.n_expert, l2, &q),
+                                                 q4s_xmx_pf_tc_bytes(gm_u, e.n_expert, l2, &q));
+                const size_t min_need = std::max(q4s_xmx_pf_tc_min_bytes(gm_g, e.n_expert),
+                                                 q4s_xmx_pf_tc_min_bytes(gm_u, e.n_expert));
+                if (disjoint && min_need > 0u) {
+                    void * buf = tc_scratch(l.dev, need);
+                    if (buf == nullptr) {
+                        buf = tc_scratch(l.dev, min_need);
+                    }
+                    const size_t cap = buf != nullptr ? tc_bytes_of(l.dev) : 0u;
+                    if (buf != nullptr && cap >= min_need) {
+                        const size_t x_bytes = ((size_t) (e.T - 1) * (size_t) e.ldx + (size_t) e.gate.n_in) * sizeof(float);
+                        const size_t y_bytes = ((size_t) (slots - 1) * (size_t) e.lda + (size_t) e.n_ff) * sizeof(float);
+                        if (!q4s_ranges_overlap(e.cur, x_bytes, buf, cap) &&
+                            !q4s_ranges_overlap(e.act, y_bytes, buf, cap)) {
+                            pf_span sp(q, PF_GEMM_GROUP);
+                            q4s_run("moe_pf_up_xmx", [&] {
+                                int32_t live_slabs = -1;
+                                q4s_xmx_pf_tc(q, gm_g, buf, cap, false, e.n_expert, l2, e.k0, false, &live_slabs, rec,
+                                              false);
+                                q4s_xmx_pf_tc(q, gm_u, buf, cap, true, e.n_expert, l2, e.k0, true, &live_slabs, rec,
+                                              true);
+                            });
+                            return true;
+                        }
+                    }
+                }
+            } else if (mr && e.gate_up.type != q4::T_FITQ && e.gate_up.type != q4::T_I8G128 &&
+                       e.gate_up.n_in > 0 && e.ldx >= e.gate_up.n_in &&
+                       e.gate_up.n_out == 2 * e.n_ff && e.lda >= 2 * e.n_ff &&
+                       q4s_gemm_supported(e.gate_up.type)) {
+                const bool disjoint = !q4s_matrix_2d_overlap(e.cur, (size_t) e.T, (size_t) e.gate_up.n_in,
+                                                             (size_t) e.ldx, sizeof(float), e.act, (size_t) slots,
+                                                             (size_t) e.gate_up.n_out, (size_t) e.lda, sizeof(float));
+                q4a_mm gm{};
+                gm.w           = e.gate_up;
+                gm.x           = e.cur;
+                gm.ldx         = e.ldx;
+                gm.y           = e.act;
+                gm.ldy         = e.lda;
+                gm.T           = slots;
+                gm.epi         = (e.gate_up.scale != 1.0f && e.gate_up.type != q4::T_F8_E4M3) ? q4_epi_scale : q4_epi_none;
+                gm.alpha       = e.gate_up.scale;
+                gm.cols        = e.bucket;
+                gm.tiles       = e.tiles;
+                gm.n_tiles     = e.n_tiles;
+                gm.max_experts = e.n_expert;
+                gm.max_slots   = e.T * e.k0;
+                const size_t need     = q4s_xmx_pf_tc_bytes(gm, e.n_expert, l2, &q);
+                const size_t min_need = q4s_xmx_pf_tc_min_bytes(gm, e.n_expert);
+                if (disjoint && min_need > 0u) {
+                    void * buf = tc_scratch(l.dev, need);
+                    if (buf == nullptr) {
+                        buf = tc_scratch(l.dev, min_need);
+                    }
+                    const size_t cap = buf != nullptr ? tc_bytes_of(l.dev) : 0u;
+                    if (buf != nullptr && cap >= min_need) {
+                        const size_t x_bytes = ((size_t) (e.T - 1) * (size_t) e.ldx + (size_t) e.gate_up.n_in) * sizeof(float);
+                        const size_t y_bytes = ((size_t) (slots - 1) * (size_t) e.lda + (size_t) e.gate_up.n_out) * sizeof(float);
+                        if (!q4s_ranges_overlap(e.cur, x_bytes, buf, cap) &&
+                            !q4s_ranges_overlap(e.act, y_bytes, buf, cap)) {
+                            {
+                                pf_span sp(q, PF_GEMM_GROUP);
+                                q4s_run("moe_pf_up_xmx", [&] {
+                                    q4s_xmx_pf_tc(q, gm, buf, cap, false, e.n_expert, l2, e.k0, false, nullptr, rec,
+                                                  false);
+                                });
+                            }
+                            q4a_elem sw{};
+                            sw.op   = q4_elem_swiglu;
+                            sw.a    = e.act;
+                            sw.lda  = e.lda;
+                            sw.b    = e.act + e.n_ff;
+                            sw.ldb  = e.lda;
+                            sw.y    = e.act;
+                            sw.ldy  = e.lda;
+                            sw.rows = slots;
+                            sw.n    = e.n_ff;
+                            {
+                                ensure_elem_checked(l.dev);
+                                pf_span sp_e(q, PF_ELEM);
+                                q4s_run("moe_pf_up_xmx_swiglu", [&] { q4s_elem(q, sw); });
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         return false;
     }
     // the routed experts: at T <= 8 the fast family where the mask's class lets it through and the shapes fit (one
@@ -1480,17 +1613,19 @@ class q4s_ops final : public q4s_ops_base {
                 q4s_fitq_moe_up(q, a, buf, cap_f, &gc, use_fast);
                 return;
             }
+            const bool xmx_mr = q4a_moe_merged(a);
             if (l.mode.prompt_fast && !l.mode.verify_window && gemm_env() != 1 && q4s_xmx_ready(q) &&
                 a.T >= q4s_xmx_moe_min_t(q) && a.k_il > 0 && a.k0 == a.k_il && a.lsel == a.k_il && a.n_expert > 0 &&
-                a.act != nullptr && a.cur != nullptr && a.sel != nullptr && a.n_ff > 0 && a.lda >= 2 * a.n_ff) {
-                const bool     mr  = q4a_moe_merged(a);
+                a.act != nullptr && a.cur != nullptr && a.sel != nullptr && a.n_ff > 0 &&
+                (xmx_mr ? (a.lda >= 2 * a.n_ff) : (a.lda >= a.n_ff))) {
+                const bool     mr  = xmx_mr;
                 const size_t   l2  = gpu_caps(l.dev).l2_bytes;
                 const bool     rec = is_recording(l);
                 const size_t   nd0 = q4s_xmx_moe_grouped_bytes(mr ? a.gate_up : a.gate, a.n_expert, a.T, a.k_il, l2, &q);
                 const size_t   nd1 = mr ? 0u : q4s_xmx_moe_grouped_bytes(a.up, a.n_expert, a.T, a.k_il, l2, &q);
                 const size_t   nd  = std::max(nd0, nd1);
                 if (nd > 0u && (mr || (a.gate.n_in == a.up.n_in && a.gate.n_out == a.up.n_out && a.gate.n_out == a.n_ff))) {
-                    void *         buf   = tc_scratch(l.dev, nd);
+                    void * buf = tc_scratch(l.dev, nd);
                     const size_t   cap   = buf != nullptr ? tc_bytes_of(l.dev) : 0u;
                     const uint64_t gen   = tc_gen_of(l.dev);
                     const size_t   slots = (size_t) a.T * (size_t) a.k_il;
@@ -1507,58 +1642,54 @@ class q4s_ops final : public q4s_ops_base {
                             q4s_xmx_moe_prep prep{};
                             ok = q4s_xmx_moe_grouped_proj(q, a.gate_up, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx,
                                                           false, a.act, a.lda, buf, cap, l2, false, false, &prep, gen,
-                                                          rec);
+                                                          rec, false);
+                        }
+                        if (ok) {
+                            // Masked-aware SwiGLU for merged gate_up: only touch live expert slots.
+                            const q4_wdesc w0 = a.gate_up;
+                            const size_t   gx = (size_t) ((a.n_ff + 255) / 256);
+                            q4s_check_kernel_once<q4s_k_moe_up_swiglu_masked>(q, 256u, "q4s_moe_up_swiglu_masked");
+                            q.submit([&](sycl::handler & h) {
+                                h.parallel_for<q4s_k_moe_up_swiglu_masked>(
+                                    q4s_range(gx, (size_t) a.k_il, (size_t) a.T, 256u),
+                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(256) {
+                                        const q4_item it(ndi);
+                                        const int     r = it.bx() * 256 + it.tid();
+                                        const int     j = it.by();
+                                        const int     t = it.bz();
+                                        if (r >= a.n_ff || j >= a.k_il || t >= a.T) return;
+                                        const int e = a.sel[(int64_t) t * a.lsel + j];
+                                        if (!q4m_expert_live(w0, e, a.n_expert)) {
+                                            return;
+                                        }
+                                        float * row = a.act + ((int64_t) t * a.k0 + j) * (int64_t) a.lda;
+                                        row[r]      = q4x_silu(row[r]) * row[a.n_ff + r];
+                                    });
+                            });
+                            return;
                         }
                     } else {
-                        const bool disjoint =
-                            !q4s_matrix_2d_overlap(a.cur, (size_t) a.T, (size_t) a.gate.n_in, (size_t) a.ldx,
-                                                   sizeof(float), a.act, slots, (size_t) a.gate.n_out, (size_t) a.lda,
-                                                   sizeof(float)) &&
-                            !q4s_matrix_2d_overlap(a.cur, (size_t) a.T, (size_t) a.up.n_in, (size_t) a.ldx,
-                                                   sizeof(float), a.act + a.n_ff, slots, (size_t) a.up.n_out,
-                                                   (size_t) a.lda, sizeof(float)) &&
-                            !q4s_matrix_2d_overlap(a.act, slots, (size_t) a.gate.n_out, (size_t) a.lda, sizeof(float),
-                                                   a.act + a.n_ff, slots, (size_t) a.up.n_out, (size_t) a.lda,
-                                                   sizeof(float));
+                        const bool disjoint = !q4s_matrix_2d_overlap(a.cur, (size_t) a.T, (size_t) a.gate.n_in,
+                                                                     (size_t) a.ldx, sizeof(float), a.act, slots,
+                                                                     (size_t) a.gate.n_out, (size_t) a.lda,
+                                                                     sizeof(float));
                         if (disjoint &&
                             q4s_xmx_moe_grouped_can_run(q, a.gate, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx, false,
                                                         a.act, a.lda, buf, cap) &&
                             q4s_xmx_moe_grouped_can_run(q, a.up, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx, false,
-                                                        a.act + a.n_ff, a.lda, buf, cap)) {
+                                                        a.act, a.lda, buf, cap)) {
                             ensure_gemm_checked(l.dev);
                             q4s_xmx_moe_prep prep{};
                             ok = q4s_xmx_moe_grouped_proj(q, a.gate, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx,
                                                           false, a.act, a.lda, buf, cap, l2, false, false, &prep, gen,
-                                                          rec) &&
+                                                          rec, false) &&
                                  q4s_xmx_moe_grouped_proj(q, a.up, a.n_expert, a.T, a.k_il, a.sel, a.cur, a.ldx, false,
-                                                          a.act + a.n_ff, a.lda, buf, cap, l2, true, true, &prep, gen,
-                                                          rec);
+                                                          a.act, a.lda, buf, cap, l2, true, true, &prep, gen, rec,
+                                                          true);
                         }
-                    }
-                    if (ok) {
-                        // Masked-aware SwiGLU: only touch slots whose expert is live in this dispatch, preserving
-                        // prior banks' outputs and never reading uninitialized memory for masked slots.
-                        const q4_wdesc w0 = mr ? a.gate_up : a.gate;
-                        const q4_wdesc w1 = mr ? a.gate_up : a.up;
-                        const size_t   gx = (size_t) ((a.n_ff + 255) / 256);
-                        q.submit([&](sycl::handler & h) {
-                            h.parallel_for<q4s_k_moe_up_swiglu_masked>(
-                                q4s_range(gx, (size_t) a.k_il, (size_t) a.T, 256u),
-                                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(256) {
-                                    const q4_item it(ndi);
-                                    const int     r = it.bx() * 256 + it.tid();
-                                    const int     j = it.by();
-                                    const int     t = it.bz();
-                                    if (r >= a.n_ff || j >= a.k_il || t >= a.T) return;
-                                    const int e = a.sel[(int64_t) t * a.lsel + j];
-                                    if (!q4m_expert_live(w0, e, a.n_expert) || (!mr && !q4m_expert_live(w1, e, a.n_expert))) {
-                                        return;
-                                    }
-                                    float * row = a.act + ((int64_t) t * a.k0 + j) * (int64_t) a.lda;
-                                    row[r]      = q4x_silu(row[r]) * row[a.n_ff + r];
-                                });
-                        });
-                        return;
+                        if (ok) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1567,6 +1698,18 @@ class q4s_ops final : public q4s_ops_base {
                 q4s_moef_iq_up(q, a);
                 return;
             }
+            if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_iq4_up_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
+                q4s_moef_iq4_up(q, a);
+                return;
+            }
+#if Q4_SYCL_SG == 16
+            if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_q4k_up_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
+                q4s_moef_q4k_up(q, a);
+                return;
+            }
+#endif
             if (!moe_fast(l, a)) {
                 if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_q4k_up_supported(a)) {
                     ensure_decode_fast_checked(l.dev);
@@ -1723,6 +1866,13 @@ class q4s_ops final : public q4s_ops_base {
                 q4s_moef_iq_down(q, a);
                 return;
             }
+#if Q4_SYCL_SG == 16
+            if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_q4k_down_supported(a)) {
+                ensure_decode_fast_checked(l.dev);
+                q4s_moef_q4k_down(q, a);
+                return;
+            }
+#endif
             if (!moe_fast(l, a)) {
                 if (l.mode.fast && (l.mode.fast_cls & q4fast_experts) != 0 && q4s_moef_q4k_down_supported(a)) {
                     ensure_decode_fast_checked(l.dev);
@@ -2109,21 +2259,23 @@ class q4s_ops final : public q4s_ops_base {
     void ensure_gemv_checked(int dev)        { ensure_family_checked(dev, kChkGemv,       "gemv kernel checks",        q4s_gemv_check); }
     void ensure_gemv_fast_checked(int dev)   { ensure_family_checked(dev, kChkGemvFast,   "gemv_fast kernel checks",   q4s_gemv_fast_check); }
     void ensure_moevf_checked(int dev)       { ensure_family_checked(dev, kChkMoevf,      "moevf kernel checks",       q4s_moevf_check); }
-    void ensure_gemm_checked(int dev)        { ensure_family_checked(dev, kChkGemm,       "gemm kernel checks",        q4s_gemm_check); }
+    // gemm/xmx, moe, decode_fast, and dec_mm launchers validate each exact kernel on first launch via
+    // q4s_check_kernel_once (avoids ~1.5s cold startup penalty from loading ~700 unused Level Zero modules).
+    void ensure_gemm_checked(int dev)        { if (dev >= 0 && dev < n_devices()) checked_mask_[(size_t) dev].fetch_or(kChkGemm, std::memory_order_release); }
     void ensure_norm_checked(int dev)        { ensure_family_checked(dev, kChkNorm,       "norm kernel checks",        q4s_norm_check); }
     void ensure_elem_checked(int dev)        { ensure_family_checked(dev, kChkElem,       "elem kernel checks",        q4s_elem_check); }
     void ensure_gdn_checked(int dev)         { ensure_family_checked(dev, kChkGdn,        "gdn kernel checks",         q4s_gdn_check); }
-    void ensure_hc_checked(int dev)          { ensure_family_checked(dev, kChkHc,         "hc kernel checks",          q4s_hc_check); }
+    void ensure_hc_checked(int dev)          { if (dev >= 0 && dev < n_devices()) checked_mask_[(size_t) dev].fetch_or(kChkHc, std::memory_order_release); }
     void ensure_ple_checked(int dev)         { ensure_family_checked(dev, kChkPle,        "ple kernel checks",         q4s_ple_check); }
-    void ensure_moe_checked(int dev)         { ensure_family_checked(dev, kChkMoe,        "moe kernel checks",         q4s_moe_check); }
+    void ensure_moe_checked(int dev)         { if (dev >= 0 && dev < n_devices()) checked_mask_[(size_t) dev].fetch_or(kChkMoe, std::memory_order_release); }
     void ensure_pf_checked(int dev)          { ensure_family_checked(dev, kChkPf,         "pf kernel checks",          q4s_pf_check); }
     void ensure_attn_checked(int dev)        { ensure_family_checked(dev, kChkAttn,       "attn kernel checks",        q4s_attn_check); }
     void ensure_qsa_checked(int dev)         { ensure_family_checked(dev, kChkQsa,        "qsa kernel checks",         q4s_qsa_check); }
-    void ensure_head_checked(int dev)        { ensure_family_checked(dev, kChkHead,       "head kernel checks",        q4s_head_check); }
+    void ensure_head_checked(int dev)        { if (dev >= 0 && dev < n_devices()) checked_mask_[(size_t) dev].fetch_or(kChkHead, std::memory_order_release); }
     void ensure_decode_checked(int dev)      { ensure_family_checked(dev, kChkDecode,     "decode kernel checks",      q4s_decode_check); }
     void ensure_fb_checked(int dev)          { ensure_family_checked(dev, kChkFb,         "fb kernel checks",          q4s_fb_check); }
-    void ensure_decode_fast_checked(int dev) { ensure_family_checked(dev, kChkDecodeFast, "decode_fast kernel checks", q4s_decode_fast_check); }
-    void ensure_dec_mm_checked(int dev)      { ensure_family_checked(dev, kChkDecMm,      "dec_mm kernel checks",      q4s_dec_mm_check); }
+    void ensure_decode_fast_checked(int dev) { if (dev >= 0 && dev < n_devices()) checked_mask_[(size_t) dev].fetch_or(kChkDecodeFast, std::memory_order_release); }
+    void ensure_dec_mm_checked(int dev)      { if (dev >= 0 && dev < n_devices()) checked_mask_[(size_t) dev].fetch_or(kChkDecMm, std::memory_order_release); }
 
     // below this prompt size the canonical GEMM wins; MAYA_Q4_GPU_GEMM=f16|mma overrides it
     int                   gemm_mma_min_ = 9;
@@ -2189,15 +2341,11 @@ class q4s_ops final : public q4s_ops_base {
     }
 
     void ensure_k2_checked(int dev = -1) {
+        // Individual k2_dec / k2_xmx launchers validate each exact kernel via q4s_check_kernel_once on first use.
         const int d0 = dev >= 0 ? dev : 0;
         const int d1 = dev >= 0 ? std::min(dev + 1, n_devices()) : n_devices();
         for (int d = d0; d < d1; ++d) {
             if (!k2_checked_[(size_t) d]) {
-                sycl::queue & q = queue(q4_launch{d, q4_queue_compute});
-                q4s_run("kernels2 kernel checks", [&] {
-                    q4s_k2_dec_check(q);
-                    q4s_k2_xmx_check(q, &caps_[(size_t) d]);
-                });
                 k2_checked_[(size_t) d] = 1u;
                 ++k2_checks_done_;
             }

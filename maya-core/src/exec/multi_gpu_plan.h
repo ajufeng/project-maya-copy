@@ -122,6 +122,12 @@ struct TopologyInput {
     // #2533: optional extra head-stage VRAM bytes (e.g. DSpark external drafter weights)
     // included in the head stage fixed VRAM charge during DS4 TP stage group weighting.
     uint64_t head_extra_bytes = 0ull;
+    // Hybrid TP VRAM+RAM routed expert offloading (modulo per-rank expert ownership):
+    // opted in by live runtime callers when dense + sharded non-routed weights fit VRAM
+    // and routed experts split across VRAM + pinned host RAM (default false for unit tests).
+    uint64_t routed_expert_bytes_total = 0ull;
+    uint64_t host_ram_budget_bytes     = 0ull;
+    bool     allow_hybrid_tp           = false;
 };
 
 struct HeadTpDecision {
@@ -168,6 +174,7 @@ struct MultiGpuPlan {
     LayerSplitPlan            hy4_predecessor_layer_plan;       // preserved ordinary LayerSplit plan before helper override
     uint32_t                  ep_degree                = 0;   // >0 when EP=N shards whole experts (e.g. glm53 n_ff=1536)
     bool                      use_expert_parallel      = false;
+    bool                      hybrid_tp_experts        = false;  // true: modulo per-rank ExpertPool VRAM+RAM hybrid TP
     bool                      tp_vetoed                = false;  // R1: pre-allocation eligibility vetoed TP cleanly
     std::string               tp_veto_reason;
     bool                      asymmetric_tp            = false;  // capability-derived BW-weighted asymmetric TP/EP

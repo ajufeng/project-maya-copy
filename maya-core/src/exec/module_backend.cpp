@@ -516,6 +516,18 @@ public:
                     topo_in.n_vocab                 = tp_geom.n_vocab;
                     topo_in.n_ff                    = eff_n_ff;
                     topo_in.expert_bytes_per_layer  = tp_geom.expert_bytes_per_layer;
+                    topo_in.routed_expert_bytes_total = tp_geom.routed_expert_bytes_total;
+                    if (bundle_.info.module_id == "glm53" && !opt.dflash2) {
+                        const char *htp_env = std::getenv("MAYA_GLM53_HYBRID_TP");
+                        const bool htp_off  = (htp_env != nullptr && (std::strcmp(htp_env, "0") == 0 || std::strcmp(htp_env, "off") == 0));
+                        if (!htp_off) {
+                            const auto mi_now = q4::os::query_memory();
+                            uint64_t host_ram_b = maya::exec::ExpertPool::compute_usable_ram_budget(mi_now, true);
+                            if (opt.has_ram_cap) host_ram_b = std::min(host_ram_b, opt.ram_cap_bytes);
+                            topo_in.host_ram_budget_bytes = host_ram_b;
+                            topo_in.allow_hybrid_tp       = true;
+                        }
+                    }
                     // Add dflash2_extra consistently to BOTH split_in.head_bytes and dense_bytes_total
                     // so multi_gpu_plan.cpp computes trunk_dense = dense_bytes_total - (embed + head)
                     // == repl_b without double-charging embed + head when repl_b < dflash2_extra.
@@ -523,7 +535,9 @@ public:
                                                           ? UINT64_MAX
                                                           : (tp_geom.dense_bytes_total + dflash2_extra);
                     topo_in.has_shared_experts      = tp_geom.has_shared_experts;
-                    topo_in.allow_head_tp           = opt.head_tp;
+                    // #2526: When NemoChonk MTP drafting is enabled on TP, rank 0 holds the full
+                    // output head + MTP block so disable head_tp before planning to charge rank 0 VRAM honestly.
+                    topo_in.allow_head_tp           = opt.head_tp && !(bundle_.info.module_id == "nemochonk" && effective_mtp);
                     topo_in.dfly2_active            = dfly2_active;
                     topo_in.dfly2_own_lm_head       = dfly2_own_lm_head;
                     topo_in.preferred_mode          = opt.multi_gpu_mode;
@@ -547,19 +561,47 @@ public:
                     }
                     // Pre-allocation TP eligibility predicate (R1): vetoes ineligible TP degrees
                     // before any communicator or TP stage resources are allocated.
-                    // P0-01: keep !effective_mtp veto for NemoChonk TP (covering both opt.mtp and
-                    // external mtp_path) until rank-0 draft state matches single-device execution.
+                    // #2526: NemoChonk TP supports rank-0 MTP drafting + multi-rank verify/rollback.
                     // P1-01/P1-02: only approve live intra-layer TP executors (do not bypass
                     // glm53_tp_can_shard geometry checks for unimplemented EP8, and report honest
                     // pipeline degree for IK2 until an intra-layer IK2 TP executor exists).
                     topo_in.tp_can_shard = [&](uint32_t w) -> bool {
                         if (w < 2u || w > 8u) return false;
                         if (bundle_.info.module_id == "hy4") return probe->hy4_tp_can_shard(w);
-                        if (bundle_.info.module_id == "nemochonk") return !effective_mtp && probe->nc_tp_can_shard(w);
+                        if (bundle_.info.module_id == "nemochonk") return probe->nc_tp_can_shard(w);
                         if (bundle_.info.module_id == "glm53") return probe->glm53_tp_can_shard(w);
                         if (bundle_.info.module_id == "ds4") return probe->ds4_tp_can_shard(w);
                         return false;
                     };
+
+                    // For DS4 on multi-GPU when aggregate VRAM comfortably exceeds total weights,
+                    // reserve DS4's actual runtime prefill scratch + KV + ExpertPool headroom on
+                    // discrete GPUs so lead-helper does not pack a discrete lead card past its
+                    // runtime ExpertPool budget (which triggers late demotions to disk, allocates
+                    // a >1 GiB staging ring, and disables StepGraph on the lead GPU).
+                    if (bundle_.info.module_id == "ds4" && budgets.size() >= 2u) {
+                        uint64_t total_model_b =
+                            split_in.embed_bytes + split_in.head_bytes + topo_in.head_extra_bytes;
+                        for (uint64_t lb : split_in.layer_bytes) total_model_b += lb;
+                        uint64_t agg_usable_b = 0ull;
+                        for (const auto &b : budgets) {
+                            if (b.vram_known) agg_usable_b += b.usable_vram;
+                        }
+                        constexpr uint64_t kKeepSlack = UINT64_C(4096) << 20;
+                        if (agg_usable_b > total_model_b && (agg_usable_b - total_model_b) > kKeepSlack) {
+                            uint64_t slack = (agg_usable_b - total_model_b) - kKeepSlack;
+                            for (auto &b : budgets) {
+                                if (!b.vram_known || b.integrated) continue;
+                                const uint64_t ds4_rt_margin =
+                                    std::max<uint64_t>(UINT64_C(3072) << 20, b.usable_vram / 6u);
+                                const uint64_t trim = std::min<uint64_t>(ds4_rt_margin, slack);
+                                if (b.usable_vram > trim + (UINT64_C(2048) << 20)) {
+                                    b.usable_vram -= trim;
+                                    slack -= trim;
+                                }
+                            }
+                        }
+                    }
 
                     const MultiGpuPlan mg_plan = plan_multi_gpu_topology(budgets, topo_in);
                     // P1-01: fail-closed guard refusing asymmetric weighted TP on unsupported plug-in routes.
@@ -587,11 +629,10 @@ public:
                         (bundle_.info.module_id == "hy4") &&
                         hy4_tp_workers.size() >= 2u &&
                         probe->hy4_tp_can_shard(static_cast<uint32_t>(hy4_tp_workers.size()));
-                    // P0-01: enforce !effective_mtp veto on nc-tp cleanly.
+                    // #2526: Allow live nc-tp with drafting (off, lookup, and rank-0 MTP).
                     const bool want_nc_tp =
                         (mg_plan.topology == MultiGpuTopology::TensorParallel) &&
                         (bundle_.info.module_id == "nemochonk") &&
-                        !effective_mtp &&
                         tp_workers.size() >= 2u &&
                         probe->nc_tp_can_shard(static_cast<uint32_t>(tp_workers.size()));
                     const bool want_glm53_tp =
@@ -648,8 +689,9 @@ public:
                         ar_transport = tp_allreduce_transport_name(tp_comm_->effective_transport());
                     } else if (want_glm53_tp) {
                         const TpAllReduceTransport req_tr = parse_tp_allreduce_transport(opt.tp_allreduce_mode);
+                        const size_t glm53_ar_chunk = mg_plan.hybrid_tp_experts ? tp_ar_chunk : 64u;
                         const size_t ar_max_floats = std::max<size_t>(
-                            static_cast<size_t>(std::max<uint32_t>(1u, tp_geom.n_embd)) * 64u, 65536u);
+                            static_cast<size_t>(std::max<uint32_t>(1u, tp_geom.n_embd)) * glm53_ar_chunk, 65536u);
                         tp_comm_ = std::make_unique<MultiGpuAllReduce>(
                             *shared_ledger_ops_, tp_workers, /*root_rank=*/0, opt.repeatable, ar_max_floats, req_tr);
                         tp_graph_coord_ = std::make_unique<TpGraphCoordinator>(
@@ -844,7 +886,11 @@ public:
                             }
                             apply_common_stage_opts(*st, dev_i);
                             const bool is_head = nc_use_head_tp || (r == 0u);
-                            // P0-01: never attach MTP on live nc-tp (vetoed before planning whenever effective_mtp).
+                            // #2526: Only rank 0 loads MTP weights and runs rank-0 draft proposals.
+                            st->set_mtp_enabled((r == 0u) ? opt.mtp : false);
+                            if (r == 0u && !opt.mtp_path.empty()) {
+                                st->attach_mtp(opt.mtp_path);
+                            }
                             maya::e2e::gpu_model::tp_rank_config rcfg{};
                             rcfg.tp_degree                = static_cast<uint32_t>(tp_n);
                             rcfg.tp_rank                  = static_cast<uint32_t>(r);
@@ -875,6 +921,7 @@ public:
                         }
                     } else if (want_glm53_tp) {
                         glm53_tp_active_       = true;
+                        glm53_tp_hybrid_       = mg_plan.hybrid_tp_experts;
                         const size_t tp_n      = tp_workers.size();
                         const uint32_t n_trunk = probe->glm53_n_trunk();
                         std::vector<int> tp_phys_devs;
@@ -898,7 +945,7 @@ public:
                             }
                             apply_common_stage_opts(*st, dev_i);
                             const bool is_head = (r == 0u);
-                            if (is_head && !opt.mtp_path.empty()) {
+                            if ((is_head || glm53_tp_hybrid_) && !opt.mtp_path.empty()) {
                                 st->attach_mtp(opt.mtp_path);
                             }
                             maya::e2e::gpu_model::tp_rank_config rcfg{};
@@ -909,6 +956,7 @@ public:
                             rcfg.replicate_shared_experts = true;
                             rcfg.head_tp                  = false;
                             rcfg.dflash2_bias             = opt.dflash2;
+                            rcfg.hybrid_experts           = glm53_tp_hybrid_;
                             rcfg.transport                = ar_transport;
                             rcfg.split_summary            = split_summary_;
                             st->configure_tp(rcfg);
@@ -1329,6 +1377,9 @@ public:
                             const uint32_t n_layers_tp =
                                 hy4_tp_active_ ? stages_[0]->hy4_n_trunk() : bundle_.info.n_layer;
                             for (uint32_t il = 0; il < n_layers_tp; ++il) {
+                                // #1890: On NemoChonk TP, only sparse DSA attention layers ('*') own KV caches;
+                                // skip GDP/MoE/Dense layers to avoid 64 wasted pinned host KV slabs on 1M startup.
+                                if (nc_tp_active_ && stages_[0]->nc_layer_kind(il) != '*') continue;
                                 auto slab = std::make_shared<maya::kv::SharedTpHostKvSlab>(
                                     static_cast<uint32_t>(tp_n), cap_rows, row_bytes, kv_fmt);
                                 for (size_t r = 0; r < tp_n; ++r) {
@@ -1693,13 +1744,16 @@ public:
                             " has no usable MTP block");
         }
         // P0-07 / P1-15: only advertise a verification window on staged paths that genuinely
-        // record pre-step window state and replay collectively. Exclude DS4 TP (where gpu_model.cpp
-        // snapshots win_pre_fixed_ after ds4_ctoks_ includes rejected tokens and replays per-rank
-        // outside the group collective), staged IK2, staged DS4 pipeline, lm_head_on_lead, and
-        // generic recipe stages.
+        // record pre-step window state and replay or device-rollback collectively. Exclude DS4 TP
+        // (where gpu_model.cpp snapshots win_pre_fixed_ after ds4_ctoks_ includes rejected tokens),
+        // staged IK2, lm_head_on_lead, and generic recipe stages. Staged DS4 pipeline supports
+        // pure per-stage device-only rollback when kv_cold_dir is empty and head is on the tail stage.
+        const bool ds4_staged_dev_win =
+            bundle_.info.module_id == "ds4" && !ds4_tp_active_ && !lm_head_on_lead_ &&
+            opt.kv_cold_dir.empty() && h_stage != nullptr && h_stage->supports_lm_head_on_lead();
         const bool staged_supports_window =
             h_stage != nullptr &&
-            (nc_tp_active_ || glm53_tp_active_ || hy4_tp_active_ ||
+            (nc_tp_active_ || glm53_tp_active_ || hy4_tp_active_ || ds4_staged_dev_win ||
              (!ds4_tp_active_ && !lm_head_on_lead_ && h_stage->supports_lm_head_on_lead() &&
               bundle_.info.module_id != "ik2" && bundle_.info.module_id != "ds4"));
         info_.verify_window = gpu_ ? static_cast<int32_t>(gpu_->verify_window_max())
@@ -1718,6 +1772,10 @@ public:
             bundle_.info.dspark_xs2_active             = gpu_->has_dspark_xs2();
             bundle_.info.dspark_auto_yielded           = gpu_->dspark_auto_yielded();
             bundle_.info.dspark_yield_reason           = gpu_->dspark_yield_reason();
+            if (bundle_.info.dspark_xs2_active && info_.parallel_draft_block <= 0) {
+                const uint32_t bs = gpu_->dspark_block_size();
+                if (bs > 0u) info_.parallel_draft_block = static_cast<int32_t>(bs);
+            }
         } else if (h_stage) {
             const auto dsnap = h_stage->dfly2_snap();
             bundle_.info.dfly2_active                  = dsnap.active;
@@ -1730,6 +1788,10 @@ public:
             bundle_.info.dspark_xs2_active             = h_stage->has_dspark_xs2();
             bundle_.info.dspark_auto_yielded           = h_stage->dspark_auto_yielded();
             bundle_.info.dspark_yield_reason           = h_stage->dspark_yield_reason();
+            if (bundle_.info.dspark_xs2_active && info_.parallel_draft_block <= 0) {
+                const uint32_t bs = h_stage->dspark_block_size();
+                if (bs > 0u) info_.parallel_draft_block = static_cast<int32_t>(bs);
+            }
         }
         info_.fast_greedy_argmax = has_gpu;
 
@@ -2242,7 +2304,8 @@ public:
         const bool glm53_large_vram = (bundle_.info.module_id == "glm53") && !glm53_tp_active_ &&
                                       gpu_ != nullptr && gpu_->device_info().mem_total >= (UINT64_C(48) << 30);
         const int64_t default_cap = (bundle_.info.module_id == "glm53")
-                                        ? (glm53_tp_active_ ? 64 : (glm53_large_vram ? 512 : 128))
+                                        ? (glm53_tp_active_ ? (glm53_tp_hybrid_ ? 2048 : 64)
+                                                            : (glm53_large_vram ? 512 : 128))
                                         : 512;
         int64_t step_cap = opt.chunk > 0 ? std::min<int64_t>(opt.chunk, 4096) : default_cap;
         if (bundle_.info.module_id == "ds4") {
@@ -3273,6 +3336,14 @@ public:
                     return gpu_->draft_dspark(static_cast<uint32_t>(last_token), n_max, out, p_out);
                 }
             }
+            if (glm53_tp_active_ && glm53_tp_hybrid_ && !stages_.empty() && stages_[0]->glm53_tp_mtp_active()) {
+                std::vector<maya::e2e::gpu_model *> tp_raw;
+                tp_raw.reserve(stages_.size());
+                for (const auto &st : stages_) tp_raw.push_back(st.get());
+                return maya::e2e::run_glm53_tp_draft_mtp(
+                    *shared_ops_, tp_raw, stage_devs_, *tp_comm_,
+                    static_cast<uint32_t>(last_token), n_max, p_min, out, p_out);
+            }
             if (auto *hs = head_stage()) {
                 return hs->draft_mtp(static_cast<uint32_t>(last_token), n_max, p_min, out, p_out);
             }
@@ -3732,7 +3803,7 @@ private:
                 // committed token prefix so post-cancel state matches a clean uncancelled run.
                 reset_model();
                 uint32_t replay_chunk = (bundle_.info.module_id == "glm53")
-                                            ? (glm53_tp_active_ ? 64u : 128u)
+                                            ? (glm53_tp_active_ ? (glm53_tp_hybrid_ ? 512u : 64u) : 128u)
                                             : 512u;
                 if (gpu_ && gpu_->ds4_has_exl3_experts()) {
                     const uint32_t cap = gpu_->ds4_exl3_effective_prefill_chunk();
@@ -3861,9 +3932,13 @@ private:
             }
             const char *par_env = std::getenv("MAYA_PARALLEL_GPU_UPLOAD");
             const bool par_ok   = !(par_env && std::strcmp(par_env, "0") == 0);
+            const char *nc_emb_env = std::getenv("MAYA_NC_HOST_EMBD");
+            if (!nc_emb_env || !nc_emb_env[0]) nc_emb_env = std::getenv("MAYA_Q4_HOST_EMBD");
+            if (!nc_emb_env || !nc_emb_env[0]) nc_emb_env = std::getenv("MAYA_NC_MAPPED_EMBED");
+            const bool nc_want_host_embd_override = (nc_emb_env != nullptr && std::atoi(nc_emb_env) > 0);
             const bool nc_share_host_embd =
                 stages_.size() > 1u && bundle_.info.module_id == "nemochonk" &&
-                (nc_tp_active_ || stages_.back()->has_mtp());
+                ((!nc_tp_active_ && stages_.back()->has_mtp()) || (nc_tp_active_ && nc_want_host_embd_override));
             if (nc_share_host_embd) {
                 // Preload stage/rank 0 first so portable host-mapped tok_embd can be shared with
                 // sibling TP ranks (or tail MTP pipeline stage) before source unmap (zero extra VRAM/RAM).
@@ -4365,8 +4440,9 @@ private:
             }
         }
         const uint32_t pos0 = stages_.front()->position();
+        const bool is_ds4   = (bundle_.info.module_id == "ds4");
         for (auto &st : stages_) {
-            st->prepare_stage_step(tokens, count);
+            st->prepare_stage_step(tokens, count, /*bind_tp_finish=*/false, /*need_all_logits=*/true);
         }
         std::vector<int> xfer_events;
         struct EventCleanup {
@@ -4394,6 +4470,22 @@ private:
                 shared_ops_->copy_peer(dst_d, stages_[s]->stage_stream_ptr(),
                                        src_d, stages_[s - 1u]->stage_stream_ptr(),
                                        static_cast<size_t>(count) * stages_[s]->stage_stream_row_bytes());
+                if (is_ds4) {
+                    shared_ops_->copy_peer(dst_d, stages_[s]->ds4_pre_ptr(),
+                                           src_d, stages_[s - 1u]->ds4_pre_ptr(),
+                                           static_cast<size_t>(count) * stages_[s]->ds4_pre_row_bytes());
+                    if (ds4_cand_stage_ >= 0 && static_cast<size_t>(ds4_cand_stage_) < s) {
+                        shared_ops_->copy_peer(dst_d, stages_[s]->ds4_cand_ptr(),
+                                               stage_devs_[static_cast<size_t>(ds4_cand_stage_)],
+                                               stages_[static_cast<size_t>(ds4_cand_stage_)]->ds4_cand_ptr(),
+                                               static_cast<size_t>(count) * stages_[s]->ds4_cand_row_bytes());
+                    }
+                    if (stages_[s]->ds4_needs_incoming_topk()) {
+                        shared_ops_->copy_peer(dst_d, stages_[s]->ds4_topk_ptr(),
+                                               src_d, stages_[s - 1u]->ds4_topk_ptr(),
+                                               static_cast<size_t>(count) * stages_[s]->ds4_topk_row_bytes());
+                    }
+                }
                 for (size_t p = 0; p < s; ++p) {
                     stages_[s]->stage_remote_yoco_kv_from(*stages_[p], stage_devs_[p], pos0, count);
                 }
@@ -4497,6 +4589,7 @@ private:
     bool supports_stage_prefill_slice_ = false;
     bool nc_tp_active_ = false;
     bool glm53_tp_active_ = false;
+    bool glm53_tp_hybrid_ = false;
     bool hy4_tp_active_ = false;
     mutable bool hy4_expert_helper_active_ = false;
     bool hy4_tp_has_helper_ = false;

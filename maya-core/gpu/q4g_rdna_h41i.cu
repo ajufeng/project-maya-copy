@@ -1138,19 +1138,15 @@ __device__ __forceinline__ float ik2_z_fast_tanhf(float x) {
     return (e - 1.0f) / (e + 1.0f);
 }
 __device__ __forceinline__ void ik2_z_ld4f(const float * p, float & a, float & b, float & c, float & d) {
-    if ((((uintptr_t) p) & 15u) == 0u) {
-        const float4 v = *reinterpret_cast<const float4 *>(p);
-        a = v.x; b = v.y; c = v.z; d = v.w;
-    } else {
-        a = p[0]; b = p[1]; c = p[2]; d = p[3];
-    }
+    typedef float v4f_a4_t __attribute__((ext_vector_type(4), aligned(4)));
+    const v4f_a4_t v =
+        *reinterpret_cast<const v4f_a4_t __attribute__((address_space(1))) *>(reinterpret_cast<uintptr_t>(p));
+    a = v[0]; b = v[1]; c = v[2]; d = v[3];
 }
 __device__ __forceinline__ void ik2_z_st4f(float * p, float a, float b, float c, float d) {
-    if ((((uintptr_t) p) & 15u) == 0u) {
-        *reinterpret_cast<float4 *>(p) = make_float4(a, b, c, d);
-    } else {
-        p[0] = a; p[1] = b; p[2] = c; p[3] = d;
-    }
+    typedef float v4f_a4_t __attribute__((ext_vector_type(4), aligned(4)));
+    *reinterpret_cast<v4f_a4_t __attribute__((address_space(1))) *>(reinterpret_cast<uintptr_t>(p)) =
+        v4f_a4_t{a, b, c, d};
 }
 __device__ __forceinline__ float ik2_z_sum16(float v) {
     v += __shfl_xor(v, 8);
@@ -1159,10 +1155,36 @@ __device__ __forceinline__ float ik2_z_sum16(float v) {
     v += __shfl_xor(v, 1);
     return v;
 }
+template <int CTRL>
+__device__ __forceinline__ float ik2_z_dpp_f32(float v) {
+#if defined(__GFX11__)
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), CTRL, 0xf, 0xf, true));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float ik2_z_sum16_dpp(float v) {
+#if defined(__GFX11__)
+    v += ik2_z_dpp_f32<0xb1>(v);
+    v += ik2_z_dpp_f32<0x4e>(v);
+    v += ik2_z_dpp_f32<0x141>(v);
+    v += ik2_z_dpp_f32<0x140>(v);
+    return v;
+#else
+    return ik2_z_sum16(v);
+#endif
+}
 __device__ __forceinline__ float ik2_z_sum32(float v) {
+#if defined(__GFX11__)
+    v = ik2_z_sum16_dpp(v);
+    const float o =
+        __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0, 0, false, false));
+    return v + o;
+#else
     v = ik2_z_sum16(v);
     v += __shfl_xor(v, 16);
     return v;
+#endif
 }
 
 __global__ void __launch_bounds__(256)
@@ -1198,18 +1220,25 @@ q4g_h41i_ik2_attn_res_dual_entry(const maya::rdna_h41i::Ik2AttnResDualDesc d) {
     for (int k = 0; k < 16; ++k) part[k] = 0.0f;
     float sq_x = 0.0f;
     const int e4 = E >> 2;
-    for (int i = tid; i < e4; i += 256) {
+    const size_t t_off = (size_t) t * (size_t) E;
+    float x_reg[3][4];
+    const bool keep_x = (xrow != nullptr && e4 <= 3 * 256);
+    int chunk = 0;
+    for (int i = tid; i < e4; i += 256, ++chunk) {
         const int e0 = i << 2;
         float q0, q1, q2, q3;
         ik2_z_ld4f(qrow + e0, q0, q1, q2, q3);
         for (int k = 0; k < n_pre; ++k) {
             float s0, s1, s2, s3;
-            ik2_z_ld4f(states[k] + (size_t) t * (size_t) E + (size_t) e0, s0, s1, s2, s3);
+            ik2_z_ld4f(states[k] + t_off + (size_t) e0, s0, s1, s2, s3);
             part[k] = fmaf(q0, s0, fmaf(q1, s1, fmaf(q2, s2, fmaf(q3, s3, part[k]))));
         }
         if (xrow != nullptr) {
             float x0, x1, x2, x3;
             ik2_z_ld4f(xrow + e0, x0, x1, x2, x3);
+            if (keep_x) {
+                x_reg[chunk][0] = x0; x_reg[chunk][1] = x1; x_reg[chunk][2] = x2; x_reg[chunk][3] = x3;
+            }
             part[n_pre] += fmaf(q0, x0, fmaf(q1, x1, fmaf(q2, x2, q3 * x3)));
             sq_x = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, sq_x))));
         }
@@ -1227,7 +1256,7 @@ q4g_h41i_ik2_attn_res_dual_entry(const maya::rdna_h41i::Ik2AttnResDualDesc d) {
         float inv_rms = 1.0f;
         if (xrow != nullptr) {
             float gs = (l16 < 8) ? red[16 * 8 + l16] : 0.0f;
-            inv_rms = 1.0f / sqrtf(ik2_z_sum16(gs) / (float) E + d.rms_eps);
+            inv_rms = 1.0f / sqrtf(ik2_z_sum16_dpp(gs) / (float) E + d.rms_eps);
         }
         float sc_k = -INFINITY;
         if (l16 < ns) {
@@ -1243,7 +1272,7 @@ q4g_h41i_ik2_attn_res_dual_entry(const maya::rdna_h41i::Ik2AttnResDualDesc d) {
         mx = fmaxf(mx, __shfl_xor(mx, 2));
         mx = fmaxf(mx, __shfl_xor(mx, 1));
         const float ek    = (l16 < ns) ? ik2_z_fast_expf(sc_k - mx) : 0.0f;
-        const float denom = ik2_z_sum16(ek);
+        const float denom = ik2_z_sum16_dpp(ek);
         const float inv_d = denom > 0.0f ? (1.0f / denom) : 0.0f;
         if (g16 == 0 && l16 < ns) {
             float w = ek * inv_d;
@@ -1252,20 +1281,25 @@ q4g_h41i_ik2_attn_res_dual_entry(const maya::rdna_h41i::Ik2AttnResDualDesc d) {
         }
     }
     __syncthreads();
-    for (int i = tid; i < e4; i += 256) {
+    chunk = 0;
+    for (int i = tid; i < e4; i += 256, ++chunk) {
         const int e0 = i << 2;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int k = 0; k < n_pre; ++k) {
             const float wk = sc_lds[k];
             float s0, s1, s2, s3;
-            ik2_z_ld4f(states[k] + (size_t) t * (size_t) E + (size_t) e0, s0, s1, s2, s3);
+            ik2_z_ld4f(states[k] + t_off + (size_t) e0, s0, s1, s2, s3);
             a0 = fmaf(wk, s0, a0); a1 = fmaf(wk, s1, a1);
             a2 = fmaf(wk, s2, a2); a3 = fmaf(wk, s3, a3);
         }
         if (xrow != nullptr) {
             const float wk = sc_lds[n_pre];
             float x0, x1, x2, x3;
-            ik2_z_ld4f(xrow + e0, x0, x1, x2, x3);
+            if (keep_x) {
+                x0 = x_reg[chunk][0]; x1 = x_reg[chunk][1]; x2 = x_reg[chunk][2]; x3 = x_reg[chunk][3];
+            } else {
+                ik2_z_ld4f(xrow + e0, x0, x1, x2, x3);
+            }
             a0 = fmaf(wk, x0, a0); a1 = fmaf(wk, x1, a1);
             a2 = fmaf(wk, x2, a2); a3 = fmaf(wk, x3, a3);
         }
@@ -1273,10 +1307,12 @@ q4g_h41i_ik2_attn_res_dual_entry(const maya::rdna_h41i::Ik2AttnResDualDesc d) {
     }
 }
 
-// Grid: ((n_expert + 1) / 2, T, 1), blockDim: 64 (2 waves = 2 expert rows per WG -> 64 WGs for NE=128).
-// Last arriving WG for token t runs sigmoid top-k selection with separate validity/picked tracking.
-__global__ void __launch_bounds__(64)
+// Grid: ((n_expert + 1) / 2, T, 1), blockDim: 64 (2 waves x 1 expert row/wave = 2 rows/WG -> 64 WGs for NE=128).
+// Balances CU parallelism (64 CUs) vs atomic contention (64 arrivals), 6x-unrolled AS1 b128, per-wave release fence,
+// and contiguous 4-expert/lane b128 load + single-reduction DPP wmax + __ballot/__ffs tie-break top-k (0 wmin DPP).
+__global__ void __launch_bounds__(64, 8)
 q4g_h41i_ik2_f32_router_fused_entry(const maya::rdna_h41i::Ik2F32RouterDesc d, uint32_t n_wgs_x) {
+    __shared__ uint32_t s_last;
     const int bx  = (int) blockIdx.x;
     const int t   = (int) blockIdx.y;
     const int tid = (int) threadIdx.x;
@@ -1292,43 +1328,92 @@ q4g_h41i_ik2_f32_router_fused_entry(const maya::rdna_h41i::Ik2F32RouterDesc d, u
     if (ex < d.n_expert) {
         const float * wr = d.w_router + (size_t) ex * (size_t) d.E;
         float acc = 0.0f;
-        for (int i = l32; i < e4; i += 32) {
-            const int e0 = i << 2;
+        int i = l32;
+        for (; i + 160 < e4; i += 192) {
+            float xa0, xa1, xa2, xa3, xb0, xb1, xb2, xb3, xc0, xc1, xc2, xc3;
+            float xd0, xd1, xd2, xd3, xe0, xe1, xe2, xe3, xf0, xf1, xf2, xf3;
+            float a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3;
+            float p0, p1, p2, p3, q0, q1, q2, q3, r0, r1, r2, r3;
+            ik2_z_ld4f(xrow + (size_t) ((i + 0) << 2), xa0, xa1, xa2, xa3);
+            ik2_z_ld4f(xrow + (size_t) ((i + 32) << 2), xb0, xb1, xb2, xb3);
+            ik2_z_ld4f(xrow + (size_t) ((i + 64) << 2), xc0, xc1, xc2, xc3);
+            ik2_z_ld4f(wr + (size_t) ((i + 0) << 2), a0, a1, a2, a3);
+            ik2_z_ld4f(wr + (size_t) ((i + 32) << 2), b0, b1, b2, b3);
+            ik2_z_ld4f(wr + (size_t) ((i + 64) << 2), c0, c1, c2, c3);
+            ik2_z_ld4f(xrow + (size_t) ((i + 96) << 2), xd0, xd1, xd2, xd3);
+            ik2_z_ld4f(xrow + (size_t) ((i + 128) << 2), xe0, xe1, xe2, xe3);
+            ik2_z_ld4f(xrow + (size_t) ((i + 160) << 2), xf0, xf1, xf2, xf3);
+            ik2_z_ld4f(wr + (size_t) ((i + 96) << 2), p0, p1, p2, p3);
+            ik2_z_ld4f(wr + (size_t) ((i + 128) << 2), q0, q1, q2, q3);
+            ik2_z_ld4f(wr + (size_t) ((i + 160) << 2), r0, r1, r2, r3);
+            acc = fmaf(a0, xa0, fmaf(a1, xa1, fmaf(a2, xa2, fmaf(a3, xa3, acc))));
+            acc = fmaf(b0, xb0, fmaf(b1, xb1, fmaf(b2, xb2, fmaf(b3, xb3, acc))));
+            acc = fmaf(c0, xc0, fmaf(c1, xc1, fmaf(c2, xc2, fmaf(c3, xc3, acc))));
+            acc = fmaf(p0, xd0, fmaf(p1, xd1, fmaf(p2, xd2, fmaf(p3, xd3, acc))));
+            acc = fmaf(q0, xe0, fmaf(q1, xe1, fmaf(q2, xe2, fmaf(q3, xe3, acc))));
+            acc = fmaf(r0, xf0, fmaf(r1, xf1, fmaf(r2, xf2, fmaf(r3, xf3, acc))));
+        }
+        for (; i < e4; i += 32) {
+            const size_t e0 = (size_t) (i << 2);
             float x0, x1, x2, x3, w0, w1, w2, w3;
             ik2_z_ld4f(xrow + e0, x0, x1, x2, x3);
             ik2_z_ld4f(wr + e0, w0, w1, w2, w3);
             acc = fmaf(w0, x0, fmaf(w1, x1, fmaf(w2, x2, fmaf(w3, x3, acc))));
         }
-        const float v = ik2_z_sum32(acc);
-        if (l32 == 0) rl[ex] = v;
+        const float v0 = ik2_z_sum32(acc);
+        if (l32 == 0) {
+            *reinterpret_cast<float __attribute__((address_space(1))) *>(reinterpret_cast<uintptr_t>(rl + ex)) = v0;
+        }
     }
+    // Every wave must drain its own global stores (vscnt(0)) BEFORE __syncthreads + inter-WG atomic arrival!
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
 
-    __shared__ uint32_t s_last;
     if (tid == 0) {
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         const uint32_t arr =
-            __hip_atomic_fetch_add(&d.d_done[t], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            __hip_atomic_fetch_add(&d.d_done[t], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_last = (arr == n_wgs_x) ? 1u : 0u;
         if (s_last != 0u) {
             __hip_atomic_store(&d.d_done[t], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
     __syncthreads();
     if (s_last == 0u || w32 != 0) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 
     const int ne     = d.n_expert;
     const int k_used = d.k_used;
+    const int e0     = l32 << 2;
+    const float __attribute__((address_space(1))) * const rl_g =
+        reinterpret_cast<const float __attribute__((address_space(1))) *>(reinterpret_cast<uintptr_t>(rl));
+    const float __attribute__((address_space(1))) * const bias_g =
+        reinterpret_cast<const float __attribute__((address_space(1))) *>(reinterpret_cast<uintptr_t>(d.router_bias));
+    float raw_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float bias_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (e0 + 3 < ne) {
+        ik2_z_ld4f(rl + e0, raw_v[0], raw_v[1], raw_v[2], raw_v[3]);
+        if (d.router_bias != nullptr) {
+            ik2_z_ld4f(d.router_bias + e0, bias_v[0], bias_v[1], bias_v[2], bias_v[3]);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = e0 + i;
+            if (e < ne) {
+                raw_v[i]  = rl_g[e];
+                bias_v[i] = (d.router_bias != nullptr) ? bias_g[e] : 0.0f;
+            }
+        }
+    }
     float    s[4], b[4];
     int32_t  avail[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int e = l32 + i * 32;
+        const int e = e0 + i;
         if (e < ne) {
-            const float raw    = rl[e];
+            const float raw    = raw_v[i];
             const bool  raw_ok = q4_isfinite_f32(raw);
-            const float bias_e = (d.router_bias != nullptr) ? d.router_bias[e] : 0.0f;
+            const float bias_e = bias_v[i];
             const bool  b_ok   = q4_isfinite_f32(bias_e);
             const float sv     = raw_ok ? ik2_z_fast_sigmoid(raw) : 0.0f;
             const float bv     = (raw_ok && b_ok) ? (sv + bias_e) : -INFINITY;
@@ -1349,15 +1434,52 @@ q4g_h41i_ik2_f32_router_fused_entry(const maya::rdna_h41i::Ik2F32RouterDesc d, u
         int32_t ma = avail[0];
         float   mv = b[0];
         float   ms = s[0];
-        int32_t mi = ma != 0 ? l32 : INT32_MAX;
+        int32_t mi = ma != 0 ? e0 : INT32_MAX;
         #pragma unroll
         for (int i = 1; i < 4; ++i) {
             const int32_t ca = avail[i];
-            const int32_t ei = ca != 0 ? (l32 + i * 32) : INT32_MAX;
+            const int32_t ei = ca != 0 ? (e0 + i) : INT32_MAX;
             if ((ca > ma) || (ca == 1 && ma == 1 && (b[i] > mv || (b[i] == mv && ei < mi)))) {
                 ma = ca; mv = b[i]; ms = s[i]; mi = ei;
             }
         }
+#if defined(__GFX11__)
+        const bool any_av = (__ballot(ma != 0) != 0ull);
+        if (!any_av) {
+            if (l32 == 0) {
+                sel[j] = -1;
+                wts[j] = 0.0f;
+            }
+            continue;
+        }
+        float wmax = (ma != 0) ? mv : -INFINITY;
+        wmax = fmaxf(wmax, ik2_z_dpp_f32<0xb1>(wmax));
+        wmax = fmaxf(wmax, ik2_z_dpp_f32<0x4e>(wmax));
+        wmax = fmaxf(wmax, ik2_z_dpp_f32<0x141>(wmax));
+        wmax = fmaxf(wmax, ik2_z_dpp_f32<0x140>(wmax));
+        wmax = fmaxf(wmax, __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, wmax), 0, 0, false, false)));
+        // Contiguous e = l32*4 + i => lowest lane matching wmax holds the globally lowest winning expert index!
+        const uint32_t tie_mask = (uint32_t) __ballot(ma != 0 && mv == wmax);
+        const int      win_lane = __ffs(tie_mask) - 1;
+        const int32_t  win_idx  = __builtin_amdgcn_readlane(mi, win_lane);
+        const float    win_s    = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, ms), win_lane));
+        if (win_lane == l32) {
+            const int slot = win_idx & 3;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (slot == i) {
+                    avail[i] = 0;
+                    b[i]     = -INFINITY;
+                    s[i]     = 0.0f;
+                }
+            }
+        }
+        if (l32 == 0) {
+            sel[j] = win_idx;
+            wts[j] = win_s;
+            sum += win_s;
+        }
+#else
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             const int32_t oa = __shfl_xor(ma, off);
@@ -1368,8 +1490,8 @@ q4g_h41i_ik2_f32_router_fused_entry(const maya::rdna_h41i::Ik2F32RouterDesc d, u
                 ma = oa; mv = ov; ms = os; mi = oi;
             }
         }
-        if (ma != 0 && (mi & 31) == l32) {
-            const int slot = mi >> 5;
+        if (ma != 0 && (mi >> 2) == l32) {
+            const int slot = mi & 3;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 if (slot == i) {
@@ -1389,6 +1511,7 @@ q4g_h41i_ik2_f32_router_fused_entry(const maya::rdna_h41i::Ik2F32RouterDesc d, u
                 wts[j] = 0.0f;
             }
         }
+#endif
     }
     if (l32 == 0) {
         const float inv = (sum > 0.0f) ? (d.route_scale / (sum + 1e-20f)) : 0.0f;
@@ -1401,9 +1524,9 @@ q4g_h41i_ik2_f32_router_fused_entry(const maya::rdna_h41i::Ik2F32RouterDesc d, u
 // Grid: (n_wgs_x, T, nq), blockDim: 256 (16 groups x 16 lanes -> 16 elems/pass, 4 passes = 64 elems/WG -> 36 WGs for E=2304).
 // Stages the 64 blended outputs in LDS and reduces using the exact 4-value quad grouping and 16-lane butterfly
 // of q4k_w34.h::q4k_ik2_multi_norm (passing E=1024, y[0]=4096, y[2,4,6,8,10,12,14]=1 -> 2^24 + 6 bit-exact).
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 q4g_h41i_ik2_loop_blend_norm_entry(const maya::rdna_h41i::Ik2LoopBlendNormDesc d, uint32_t n_wgs_x) {
-    __shared__ float sm[208];  // sm[0..127] = g_src, sm[128..191] = 64 WG outputs, sm[192] = inv_rms
+    __shared__ float sm[208];  // sm[0..127] = g_src (when R>64), sm[128..191] = 64 WG outputs, sm[192] = inv_rms
     const int bx  = (int) blockIdx.x;
     const int t   = (int) blockIdx.y;
     const int qi  = (int) blockIdx.z;
@@ -1417,41 +1540,113 @@ q4g_h41i_ik2_loop_blend_norm_entry(const maya::rdna_h41i::Ik2LoopBlendNormDesc d
     const int l16 = tid & 15;
 
     const float * g_src = d.g_all[qi] + (size_t) t * (size_t) R;
-    if (tid < R) sm[tid] = g_src[tid];
-    if (tid < 64) sm[128 + tid] = 0.0f;
-    __syncthreads();
+    const float * wf    = d.w_f[qi];
+    const float * wg    = d.w_g[qi];
+    const float * xr    = d.x_src[qi] + (size_t) t * (size_t) E;
+    const float * mr    = d.m_src[qi] + (size_t) t * (size_t) E;
+    float *       odst  = d.out[qi] + (size_t) t * (size_t) E;
 
-    const float * wf   = d.w_f[qi];
-    const float * wg   = d.w_g[qi];
-    const float * xr   = d.x_src[qi] + (size_t) t * (size_t) E;
-    const float * mr   = d.m_src[qi] + (size_t) t * (size_t) E;
-    float *       odst = d.out[qi] + (size_t) t * (size_t) E;
+    const int rows_wg = (E <= 1024) ? 64 : ((d.nq == 1) ? 16 : 32);
+    const int e_start = bx * rows_wg;
+    const int e_end   = (e_start + rows_wg < E) ? (e_start + rows_wg) : E;
 
-    const int e_start = bx * 64;
-    const int e_end   = (e_start + 64 < E) ? (e_start + 64) : E;
-    for (int e = e_start + g16; e < e_end; e += 16) {
-        const float * wfe = wf + (size_t) e * (size_t) R;
-        const float * wge = wg + (size_t) e * (size_t) R;
-        float fa = 0.0f, ga = 0.0f;
-        for (int i = l16; i < r4; i += 16) {
-            const int r0 = i << 2;
-            float f0, f1, f2, f3, g0, g1, g2, g3;
-            ik2_z_ld4f(wfe + r0, f0, f1, f2, f3);
-            ik2_z_ld4f(wge + r0, g0, g1, g2, g3);
-            const float v0 = sm[r0 + 0], v1 = sm[r0 + 1], v2 = sm[r0 + 2], v3 = sm[r0 + 3];
-            fa = fmaf(f0, v0, fmaf(f1, v1, fmaf(f2, v2, fmaf(f3, v3, fa))));
-            ga = fmaf(g0, v0, fmaf(g1, v1, fmaf(g2, v2, fmaf(g3, v3, ga))));
+    if (r4 <= 16) {
+        // Fast path for R <= 64: keep g_src in 4 VGPRs/lane (0 LDS reads, 0 initial barrier for E > 1024),
+        // compact 1-row loop (low VGPR <= 40, high occupancy, 0 stall waiting for 8 loads).
+        if (E <= 1024) {
+            if (tid < 64) sm[128 + tid] = 0.0f;
+            __syncthreads();
         }
-        const float fp = ik2_z_sum16(fa);
-        const float gp = ik2_z_sum16(ga);
-        if (l16 == 0) {
-            const float fg = ik2_z_fast_tanhf(fp);
-            const float gn = ik2_z_fast_tanhf(gp);
-            const float ov = (1.0f - fg) * xr[e] + gn * mr[e];
-            odst[e] = ov;
-            sm[128 + (e - e_start)] = ov;
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        if (l16 < r4) {
+            ik2_z_ld4f(g_src + (size_t) (l16 << 2), v0, v1, v2, v3);
+        }
+        int e = e_start + g16;
+        for (; e + 16 < e_end; e += 32) {
+            const int e1 = e + 16;
+            float fa0 = 0.0f, ga0 = 0.0f, fa1 = 0.0f, ga1 = 0.0f;
+            if (l16 < r4) {
+                const int r0 = l16 << 2;
+                float f0, f1, f2, f3, g0, g1, g2, g3;
+                float p0, p1, p2, p3, q0, q1, q2, q3;
+                ik2_z_ld4f(wf + (size_t) e * (size_t) R + r0, f0, f1, f2, f3);
+                ik2_z_ld4f(wg + (size_t) e * (size_t) R + r0, g0, g1, g2, g3);
+                ik2_z_ld4f(wf + (size_t) e1 * (size_t) R + r0, p0, p1, p2, p3);
+                ik2_z_ld4f(wg + (size_t) e1 * (size_t) R + r0, q0, q1, q2, q3);
+                fa0 = fmaf(f0, v0, fmaf(f1, v1, fmaf(f2, v2, f3 * v3)));
+                ga0 = fmaf(g0, v0, fmaf(g1, v1, fmaf(g2, v2, g3 * v3)));
+                fa1 = fmaf(p0, v0, fmaf(p1, v1, fmaf(p2, v2, p3 * v3)));
+                ga1 = fmaf(q0, v0, fmaf(q1, v1, fmaf(q2, v2, q3 * v3)));
+            }
+            const float fp0 = ik2_z_sum16_dpp(fa0);
+            const float gp0 = ik2_z_sum16_dpp(ga0);
+            const float fp1 = ik2_z_sum16_dpp(fa1);
+            const float gp1 = ik2_z_sum16_dpp(ga1);
+            if (l16 == 0) {
+                const float ov0 = (1.0f - ik2_z_fast_tanhf(fp0)) * xr[e] + ik2_z_fast_tanhf(gp0) * mr[e];
+                const float ov1 = (1.0f - ik2_z_fast_tanhf(fp1)) * xr[e1] + ik2_z_fast_tanhf(gp1) * mr[e1];
+                *reinterpret_cast<float __attribute__((address_space(1))) *>(
+                    reinterpret_cast<uintptr_t>(odst + e)) = ov0;
+                *reinterpret_cast<float __attribute__((address_space(1))) *>(
+                    reinterpret_cast<uintptr_t>(odst + e1)) = ov1;
+                if (E <= 1024) {
+                    sm[128 + (e - e_start)]  = ov0;
+                    sm[128 + (e1 - e_start)] = ov1;
+                }
+            }
+        }
+        for (; e < e_end; e += 16) {
+            float fa = 0.0f, ga = 0.0f;
+            if (l16 < r4) {
+                const int r0 = l16 << 2;
+                float f0, f1, f2, f3, g0, g1, g2, g3;
+                ik2_z_ld4f(wf + (size_t) e * (size_t) R + r0, f0, f1, f2, f3);
+                ik2_z_ld4f(wg + (size_t) e * (size_t) R + r0, g0, g1, g2, g3);
+                fa = fmaf(f0, v0, fmaf(f1, v1, fmaf(f2, v2, f3 * v3)));
+                ga = fmaf(g0, v0, fmaf(g1, v1, fmaf(g2, v2, g3 * v3)));
+            }
+            const float fp = ik2_z_sum16_dpp(fa);
+            const float gp = ik2_z_sum16_dpp(ga);
+            if (l16 == 0) {
+                const float fg = ik2_z_fast_tanhf(fp);
+                const float gn = ik2_z_fast_tanhf(gp);
+                const float ov = (1.0f - fg) * xr[e] + gn * mr[e];
+                *reinterpret_cast<float __attribute__((address_space(1))) *>(
+                    reinterpret_cast<uintptr_t>(odst + e)) = ov;
+                if (E <= 1024) sm[128 + (e - e_start)] = ov;
+            }
+        }
+    } else {
+        if (tid < R) sm[tid] = g_src[tid];
+        if (E <= 1024 && tid < 64) sm[128 + tid] = 0.0f;
+        __syncthreads();
+        for (int e = e_start + g16; e < e_end; e += 16) {
+            const float * wfe = wf + (size_t) e * (size_t) R;
+            const float * wge = wg + (size_t) e * (size_t) R;
+            float fa = 0.0f, ga = 0.0f;
+            for (int i = l16; i < r4; i += 16) {
+                const int r0 = i << 2;
+                float f0, f1, f2, f3, g0, g1, g2, g3;
+                ik2_z_ld4f(wfe + r0, f0, f1, f2, f3);
+                ik2_z_ld4f(wge + r0, g0, g1, g2, g3);
+                const float v0 = sm[r0 + 0], v1 = sm[r0 + 1], v2 = sm[r0 + 2], v3 = sm[r0 + 3];
+                fa = fmaf(f0, v0, fmaf(f1, v1, fmaf(f2, v2, fmaf(f3, v3, fa))));
+                ga = fmaf(g0, v0, fmaf(g1, v1, fmaf(g2, v2, fmaf(g3, v3, ga))));
+            }
+            const float fp = ik2_z_sum16_dpp(fa);
+            const float gp = ik2_z_sum16_dpp(ga);
+            if (l16 == 0) {
+                const float fg = ik2_z_fast_tanhf(fp);
+                const float gn = ik2_z_fast_tanhf(gp);
+                const float ov = (1.0f - fg) * xr[e] + gn * mr[e];
+                *reinterpret_cast<float __attribute__((address_space(1))) *>(
+                    reinterpret_cast<uintptr_t>(odst + e)) = ov;
+                if (E <= 1024) sm[128 + (e - e_start)] = ov;
+            }
         }
     }
+    // Every wave must drain its own odst global stores (vscnt(0)) BEFORE __syncthreads + inter-WG atomic arrival!
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
 
     const int slot = t * d.nq + qi;
@@ -1472,28 +1667,34 @@ q4g_h41i_ik2_loop_blend_norm_entry(const maya::rdna_h41i::Ik2LoopBlendNormDesc d
         if (tid == 0) {
             if (E <= 1024) {
                 d.d_sq_buf[(size_t) slot * 64u + (size_t) bx] = tot_wg;
+                __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
-            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             const uint32_t arr =
-                __hip_atomic_fetch_add(&d.d_done[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+                __hip_atomic_fetch_add(&d.d_done[slot], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) + 1u;
             s_last = (arr == n_wgs_x) ? 1u : 0u;
             if (s_last != 0u) {
                 __hip_atomic_store(&d.d_done[slot], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
             }
         }
     }
     __syncthreads();
     if (s_last == 0u) return;
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 
     const int e4 = E >> 2;
+    float a_reg[3][4];
+    const bool keep_a = (E > 1024 && e4 <= 3 * 256);
     if (E > 1024) {
-        // Exact 256-thread stride-1024 quad FMA + 16-group butterfly matching q4k_w34.h:5305-5313 bit-for-bit.
+        // Exact 256-thread stride-1024 quad FMA + 16-group butterfly matching q4k_w34.h bit-for-bit.
         float sq = 0.0f;
-        for (int i = tid; i < e4; i += 256) {
+        int chunk = 0;
+        for (int i = tid; i < e4; i += 256, ++chunk) {
             const int e0 = i << 2;
             float a0, a1, a2, a3;
             ik2_z_ld4f(odst + e0, a0, a1, a2, a3);
+            if (keep_a) {
+                a_reg[chunk][0] = a0; a_reg[chunk][1] = a1; a_reg[chunk][2] = a2; a_reg[chunk][3] = a3;
+            }
             sq = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, sq))));
         }
         const float gsum = ik2_z_sum16(sq);
@@ -1518,10 +1719,15 @@ q4g_h41i_ik2_loop_blend_norm_entry(const maya::rdna_h41i::Ik2LoopBlendNormDesc d
     __syncthreads();
     const float inv = sm[192];
     const float * nw = d.norm_w[qi];
-    for (int i = tid; i < e4; i += 256) {
+    int chunk = 0;
+    for (int i = tid; i < e4; i += 256, ++chunk) {
         const int e0 = i << 2;
         float a0, a1, a2, a3, nw0, nw1, nw2, nw3;
-        ik2_z_ld4f(odst + e0, a0, a1, a2, a3);
+        if (keep_a) {
+            a0 = a_reg[chunk][0]; a1 = a_reg[chunk][1]; a2 = a_reg[chunk][2]; a3 = a_reg[chunk][3];
+        } else {
+            ik2_z_ld4f(odst + e0, a0, a1, a2, a3);
+        }
         ik2_z_ld4f(nw + e0, nw0, nw1, nw2, nw3);
         ik2_z_st4f(odst + e0, a0 * inv * nw0, a1 * inv * nw1, a2 * inv * nw2, a3 * inv * nw3);
     }
@@ -1695,8 +1901,9 @@ bool try_ik2_loop_blend_norm_rdna(void * stream, const Ik2LoopBlendNormDesc & d,
             }
         }
     }
-    const uint32_t n_wgs_x = (uint32_t) ((static_cast<uint64_t>(d.E) + 63ull) / 64ull);
-    if (n_wgs_x == 0u || n_wgs_x > 64u) return false;
+    const uint64_t rows_wg = (d.E <= 1024) ? 64ull : ((d.nq == 1) ? 16ull : 32ull);
+    const uint32_t n_wgs_x = (uint32_t) ((static_cast<uint64_t>(d.E) + rows_wg - 1ull) / rows_wg);
+    if (n_wgs_x == 0u || (d.E <= 1024 && n_wgs_x > 64u)) return false;
     q4g_stream_t s = reinterpret_cast<q4g_stream_t>(stream);
     Q4_LAUNCH((&q4g_h41i_ik2_loop_blend_norm_entry), dim3(n_wgs_x, (unsigned) d.T, (unsigned) d.nq), dim3(256u), 0u, s,
               d, n_wgs_x);

@@ -13,6 +13,7 @@
 #include "ds4_v1243_policy.h"
 #include "expert_pool.h"
 #include "gpu/q4a_ds4.h"
+#include "gpu/q4a_glm53.h"
 #include "gpu/q4a_norm.h"
 #include "q4_quant.h"
 #include "src/draft/draft_policy_h41k.h"
@@ -497,6 +498,7 @@ MultiGpuAllReduce::~MultiGpuAllReduce() {
     fp64_reduce_pool_.reset();
     release_fp64_pinned_pool();
     release_f16_zc_pool();
+    release_f16_p2p_pool();
     destroy_tp_comm(/*rethrow_errors=*/false);
 }
 
@@ -774,11 +776,22 @@ void MultiGpuAllReduce::all_reduce_bf16(const std::vector<const float *> &rank_i
         return;
     }
 
-    ensure_tp_comm(static_cast<size_t>(n_floats));
+    if (comm_id_ < 0 || static_cast<size_t>(n_floats) > comm_max_floats_) {
+        ensure_tp_comm(static_cast<size_t>(n_floats));
+    }
     if (comm_id_ >= 0) {
         ops_.tp_comm_all_reduce(comm_id_, rank_in.data(), rank_out.data(), static_cast<size_t>(n_floats),
                                 rank_residual.empty() ? nullptr : rank_residual.data(), sync_after);
         ++stats_.tp_a2a_calls;
+        if (effective_transport_ == TpAllReduceTransport::P2pBf16Copy && n_floats <= 16384u) {
+            const uint64_t bf16_b = n_floats * sizeof(uint16_t);
+            const uint64_t nr     = static_cast<uint64_t>(n_ranks);
+            const uint64_t wb     = nr * (nr - 1ull) * bf16_b;
+            stats_.wire_bytes    += wb;
+            stats_.peer_copies   += nr * (nr - 1ull);
+            stats_.peer_bytes    += wb;
+            return;
+        }
         q4_dev_ops::q4_tp_comm_last_call lc{};
         if (ops_.tp_comm_get_last_call(comm_id_, &lc) && lc.valid) {
             stats_.wire_bytes += lc.wire_bytes;
@@ -832,7 +845,7 @@ bool MultiGpuAllReduce::ensure_f16_zc_pool(size_t n_floats) {
     f16_zc_in_.assign(nranks, nullptr);
     try {
         for (size_t r = 0u; r < nranks; ++r) {
-            f16_zc_in_[r] = static_cast<uint16_t *>(ops_.alloc(devices_[r], bytes, q4_mem::host_mapped));
+            f16_zc_in_[r] = static_cast<uint16_t *>(ops_.alloc(devices_[r], bytes, q4_mem::host_pinned));
             if (!f16_zc_in_[r]) {
                 release_f16_zc_pool();
                 f16_zc_disabled_ = true;
@@ -840,7 +853,7 @@ bool MultiGpuAllReduce::ensure_f16_zc_pool(size_t n_floats) {
             }
         }
         f16_zc_out_ = static_cast<uint16_t *>(ops_.alloc(devices_[static_cast<size_t>(root_rank_)], bytes,
-                                                         q4_mem::host_mapped));
+                                                         q4_mem::host_pinned));
         if (!f16_zc_out_) {
             release_f16_zc_pool();
             f16_zc_disabled_ = true;
@@ -858,18 +871,210 @@ bool MultiGpuAllReduce::ensure_f16_zc_pool(size_t n_floats) {
 void MultiGpuAllReduce::release_f16_zc_pool() noexcept {
     for (size_t r = 0u; r < f16_zc_in_.size(); ++r) {
         if (f16_zc_in_[r] != nullptr && r < devices_.size()) {
-            try { ops_.release(devices_[r], f16_zc_in_[r], q4_mem::host_mapped); } catch (...) {}
+            try { ops_.release(devices_[r], f16_zc_in_[r], q4_mem::host_pinned); } catch (...) {}
             f16_zc_in_[r] = nullptr;
         }
     }
     f16_zc_in_.clear();
     if (f16_zc_out_ != nullptr && static_cast<size_t>(root_rank_) < devices_.size()) {
         try {
-            ops_.release(devices_[static_cast<size_t>(root_rank_)], f16_zc_out_, q4_mem::host_mapped);
+            ops_.release(devices_[static_cast<size_t>(root_rank_)], f16_zc_out_, q4_mem::host_pinned);
         } catch (...) {}
         f16_zc_out_ = nullptr;
     }
     f16_zc_cap_floats_ = 0u;
+}
+
+void MultiGpuAllReduce::release_f16_p2p_pool() noexcept {
+    for (size_t r = 0u; r < f16_p2p_ev_reduce_.size(); ++r) {
+        if (f16_p2p_ev_reduce_[r] >= 0) {
+            try {
+                if (!ops_.event_done(f16_p2p_ev_reduce_[r])) {
+                    q4_dev_wait(ops_, f16_p2p_ev_reduce_[r]);
+                }
+            } catch (...) {}
+            try { ops_.event_free(f16_p2p_ev_reduce_[r]); } catch (...) {}
+            f16_p2p_ev_reduce_[r] = -1;
+        }
+    }
+    f16_p2p_ev_reduce_.clear();
+    for (size_t r = 0u; r < f16_p2p_ev_xfer_.size(); ++r) {
+        if (f16_p2p_ev_xfer_[r] >= 0) {
+            try {
+                if (!ops_.event_done(f16_p2p_ev_xfer_[r])) {
+                    q4_dev_wait(ops_, f16_p2p_ev_xfer_[r]);
+                }
+            } catch (...) {}
+            try { ops_.event_free(f16_p2p_ev_xfer_[r]); } catch (...) {}
+            f16_p2p_ev_xfer_[r] = -1;
+        }
+    }
+    f16_p2p_ev_xfer_.clear();
+    for (size_t r = 0u; r < f16_p2p_self_.size(); ++r) {
+        if (f16_p2p_self_[r] != nullptr && r < devices_.size()) {
+            try { ops_.release(devices_[r], f16_p2p_self_[r], q4_mem::device); } catch (...) {}
+            f16_p2p_self_[r] = nullptr;
+        }
+    }
+    f16_p2p_self_.clear();
+    for (size_t r = 0u; r < f16_p2p_peer_.size(); ++r) {
+        if (f16_p2p_peer_[r] != nullptr && r < devices_.size()) {
+            try { ops_.release(devices_[r], f16_p2p_peer_[r], q4_mem::device); } catch (...) {}
+            f16_p2p_peer_[r] = nullptr;
+        }
+    }
+    f16_p2p_peer_.clear();
+    f16_p2p_cap_floats_ = 0u;
+}
+
+bool MultiGpuAllReduce::ensure_f16_p2p_pool(size_t n_floats) {
+    if (f16_p2p_disabled_ || n_floats == 0u || devices_.size() != 2u || !full_p2p_) return false;
+    if (f16_p2p_cap_floats_ >= n_floats && f16_p2p_self_.size() == 2u && f16_p2p_peer_.size() == 2u) {
+        return true;
+    }
+    if (ops_.info(devices_[0]).backend != "cuda") {
+        f16_p2p_disabled_ = true;
+        return false;
+    }
+    for (size_t r = 0u; r < devices_.size(); ++r) {
+        try { ops_.sync(make_launch(devices_[r], false)); } catch (...) {}
+        try {
+            q4_launch lc = make_launch(devices_[r], false);
+            lc.queue     = q4_queue_copy;
+            ops_.sync(lc);
+        } catch (...) {}
+    }
+    release_f16_p2p_pool();
+    const size_t cap   = std::max<size_t>(n_floats, 16384u);
+    const size_t bytes = ((cap * sizeof(uint16_t)) + 255u) & ~size_t(255u);
+    f16_p2p_self_.assign(2u, nullptr);
+    f16_p2p_peer_.assign(2u, nullptr);
+    f16_p2p_ev_reduce_.assign(2u, -1);
+    f16_p2p_ev_xfer_.assign(2u, -1);
+    try {
+        for (size_t r = 0u; r < 2u; ++r) {
+            f16_p2p_self_[r] = static_cast<uint16_t *>(ops_.alloc(devices_[r], bytes, q4_mem::device));
+            f16_p2p_peer_[r] = static_cast<uint16_t *>(ops_.alloc(devices_[r], bytes, q4_mem::device));
+            if (!f16_p2p_self_[r] || !f16_p2p_peer_[r]) {
+                release_f16_p2p_pool();
+                f16_p2p_disabled_ = true;
+                return false;
+            }
+        }
+        f16_p2p_cap_floats_ = cap;
+        return true;
+    } catch (...) {
+        release_f16_p2p_pool();
+        f16_p2p_disabled_ = true;
+        return false;
+    }
+}
+
+bool MultiGpuAllReduce::try_all_reduce_f16_p2p_cuda(const std::vector<const float *> &rank_in,
+                                                    const std::vector<float *> &rank_out,
+                                                    uint64_t n_floats,
+                                                    const std::vector<const float *> &rank_residual) {
+    if (repeatable_ || devices_.size() != 2u || n_floats == 0u ||
+        n_floats > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    ensure_tp_comm(static_cast<size_t>(std::min<uint64_t>(n_floats, 16384u)));
+    if (!full_p2p_ || !ensure_f16_p2p_pool(static_cast<size_t>(n_floats))) {
+        return false;
+    }
+
+    q4_launch l_comp[2] = {make_launch(devices_[0], false), make_launch(devices_[1], false)};
+    q4_launch l_copy[2] = {l_comp[0], l_comp[1]};
+    l_copy[0].queue     = q4_queue_copy;
+    l_copy[1].queue     = q4_queue_copy;
+
+    int ev_pack[2] = {-1, -1};
+    int ev_xfer[2] = {-1, -1};
+    auto cleanup_evs = [&]() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            if (ev_pack[i] >= 0) {
+                try { ops_.event_free(ev_pack[i]); } catch (...) {}
+                ev_pack[i] = -1;
+            }
+            if (ev_xfer[i] >= 0) {
+                try { ops_.event_free(ev_xfer[i]); } catch (...) {}
+                ev_xfer[i] = -1;
+            }
+        }
+    };
+
+    try {
+        // 1. Pack FP32 -> IEEE FP16 on each GPU's compute stream + record completion event.
+        //    Wait for prior copy of f16_p2p_self_[r] to finish before overwriting it.
+        for (size_t r = 0u; r < 2u; ++r) {
+            if (f16_p2p_ev_xfer_[r] >= 0) {
+                ops_.event_wait(l_comp[r], f16_p2p_ev_xfer_[r]);
+                ops_.event_free(f16_p2p_ev_xfer_[r]);
+                f16_p2p_ev_xfer_[r] = -1;
+            }
+            q4a_glm53 pk{};
+            pk.op  = 0x7001;
+            pk.T   = 1;
+            pk.E   = static_cast<int32_t>(n_floats);
+            pk.x   = rank_in[r];
+            pk.out = reinterpret_cast<float *>(f16_p2p_self_[r]);
+            ops_.glm53_ext(l_comp[r], pk);
+            ev_pack[r] = ops_.event_record(l_comp[r]);
+        }
+
+        // 2. Full-duplex bidirectional P2P DMA on each GPU's async copy stream:
+        //    GPU 0 copy stream pushes self[0] -> peer[1], GPU 1 copy stream pushes self[1] -> peer[0].
+        for (size_t r = 0u; r < 2u; ++r) {
+            const size_t dst_r = r ^ 1u;
+            ops_.event_wait(l_copy[r], ev_pack[r]);
+            if (f16_p2p_ev_reduce_[dst_r] >= 0) {
+                ops_.event_wait(l_copy[r], f16_p2p_ev_reduce_[dst_r]);
+                ops_.event_free(f16_p2p_ev_reduce_[dst_r]);
+                f16_p2p_ev_reduce_[dst_r] = -1;
+            }
+            q4a_glm53 cp{};
+            cp.op  = 0x7003;
+            cp.T   = 1;
+            cp.E   = static_cast<int32_t>(n_floats);
+            cp.x   = reinterpret_cast<const float *>(f16_p2p_self_[r]);
+            cp.out = reinterpret_cast<float *>(f16_p2p_peer_[dst_r]);
+            ops_.glm53_ext(l_copy[r], cp);
+            ev_xfer[r] = ops_.event_record(l_copy[r]);
+        }
+
+        // 3. Exact ascending rank-order FP16 -> FP32 reduce (rank0 + rank1 + optional residual) on compute stream.
+        for (size_t r = 0u; r < 2u; ++r) {
+            const size_t src_r = r ^ 1u;
+            ops_.event_wait(l_comp[r], ev_xfer[src_r]);
+            q4a_glm53 rd{};
+            rd.op  = 0x7002;
+            rd.T   = 1;
+            rd.E   = static_cast<int32_t>(n_floats);
+            rd.x   = reinterpret_cast<const float *>(r == 0u ? f16_p2p_self_[0] : f16_p2p_peer_[1]);
+            rd.x2  = reinterpret_cast<const float *>(r == 0u ? f16_p2p_peer_[0] : f16_p2p_self_[1]);
+            rd.x3  = (!rank_residual.empty() ? rank_residual[r] : nullptr);
+            rd.out = rank_out[r];
+            ops_.glm53_ext(l_comp[r], rd);
+            f16_p2p_ev_reduce_[r] = ops_.event_record(l_comp[r]);
+        }
+        for (size_t r = 0u; r < 2u; ++r) {
+            f16_p2p_ev_xfer_[r] = ev_xfer[r];
+            ev_xfer[r]          = -1;
+        }
+        cleanup_evs();
+    } catch (...) {
+        cleanup_evs();
+        f16_p2p_disabled_ = true;
+        release_f16_p2p_pool();
+        return false;
+    }
+
+    ++stats_.all_reduce_calls;
+    const uint64_t f16_b = n_floats * sizeof(uint16_t);
+    stats_.peer_copies += 2ull;
+    stats_.peer_bytes  += 2ull * f16_b;
+    stats_.wire_bytes  += 2ull * f16_b;
+    return true;
 }
 
 void MultiGpuAllReduce::all_reduce_f16_zc(const std::vector<const float *> &rank_in,
@@ -884,6 +1089,11 @@ void MultiGpuAllReduce::all_reduce_f16_zc(const std::vector<const float *> &rank
         throw std::invalid_argument("all_reduce_f16_zc: rank_residual size mismatch");
     }
     if (n_floats == 0u) return;
+
+    if (!repeatable_ && n_ranks == 2u &&
+        try_all_reduce_f16_p2p_cuda(rank_in, rank_out, n_floats, rank_residual)) {
+        return;
+    }
 
     const int zc_lim = std::min(8, ds4_ar_zc_max_env());
     if (repeatable_ || n_ranks <= 1u || static_cast<int>(n_ranks) > zc_lim ||

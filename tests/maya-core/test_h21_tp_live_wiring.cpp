@@ -2085,13 +2085,13 @@ void test_live_gpu_model_and_module_backend() {
                         std::string(spec.id) + " split_summary reports tp_veto");
                 const bool expect_staged_window =
                     (std::strcmp(spec.id, "nemochonk") == 0 || std::strcmp(spec.id, "glm53") == 0 ||
-                     std::strcmp(spec.id, "hy4") == 0);
+                     std::strcmp(spec.id, "hy4") == 0 || std::strcmp(spec.id, "ds4") == 0);
                 if (expect_staged_window) {
                     require(be->info().verify_window > 0,
                             std::string(spec.id) + " P1-15: real staged pipeline advertises verify_window > 0");
                 } else {
                     require(be->info().verify_window == 0,
-                            std::string(spec.id) + " P1-15: staged ik2/ds4 pipeline advertises verify_window == 0");
+                            std::string(spec.id) + " P1-15: staged ik2 pipeline advertises verify_window == 0");
                 }
             } else {
                 require(info.tp_degree == tp, std::string(spec.id) + " live TP tp_degree mismatch");
@@ -3432,26 +3432,24 @@ void test_track_n3_matrix() {
             }
         }
         {
-            // P0-01 + P0-08 + P1-09 + P1-13: 2-GPU NemoChonk opt.mtp=true cleanly vetoes nc-tp,
+            // #2526 + P0-08 + P1-09 + P1-13: 2-GPU NemoChonk opt.mtp=true stays in live nc-tp (TP=2,
+            // rank-0 MTP drafter with full head), preserves full logits & draft parity vs 1-GPU,
             // refuses zero-new-row keep, matches independent fresh retained-prefix run on partial keep,
             // AND rebuilds MTP drafter across committed prefix on mid-layer cancel (no silent 0 drafts)!
-            const uint64_t c0 = MultiGpuAllReduce::total_comms_created();
             module_backend_options o2{};
             o2.model_path = nc_path; o2.backend_name = "gpu"; o2.gpu_ops = ops_tbl; o2.devices = {0, 1};
             o2.repeatable = true; o2.mtp = true; o2.require_mtp = true; o2.multi_gpu_mode = "tp"; o2.n_seq_max = 2;
             loaded_module_info info2{};
             auto b2 = make_module_backend(o2, &info2);
-            require(info2.tp_vetoed && info2.tp_degree == 1u && !info2.tp_live_allreduce &&
+            require(!info2.tp_vetoed && info2.tp_degree == 2u && info2.tp_live_allreduce &&
                         b2->info().mtp && b2->info().verify_window == 16,
-                    "P0-01: nemochonk opt.mtp=true cleanly vetoes nc-tp & enables MTP");
-            require(MultiGpuAllReduce::total_comms_created() == c0,
-                    "P0-01: vetoed nemochonk opt.mtp=true allocates zero orphan comms");
+                    "#2526: nemochonk opt.mtp=true stays in live nc-tp (TP=2) & enables rank-0 MTP");
             int32_t s = b2->seq_new();
             std::vector<float> got, got_cont;
             q4::append_options ao{}; ao.logits = q4::logits_mode::last; ao.logits_out = &got;
             q4::seq_input sin{}; sin.n = 4; sin.tokens = prompt;
             b2->append(s, sin, ao);
-            require(max_abs_diff(got, nc_ref, 64u) < 1e-4, "P0-01: vetoed nemochonk pipeline full logits parity vs 1-GPU");
+            require(max_abs_diff(got, nc_ref, 64u) < 1e-4, "#2526: live nc-tp (opt.mtp=true) full logits parity vs 1-GPU");
             const int32_t cur = q4::greedy_pick(got.data(), b2->info().n_vocab);
             std::vector<int32_t> d_before, d_after;
             b2->draft(s, cur, 3, 0.0f, d_before);

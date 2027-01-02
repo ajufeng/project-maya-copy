@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4_sycl.h - the SYCL half of the portability layer. maya-core/gpu/q4_gpu.h includes it when the compiler runs
@@ -9,11 +11,16 @@
 
 #include <sycl/sycl.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 // Q4_SYCL_SG: the sub-group width every kernel is compiled for; each kernel pins it with Q4S_KERNEL(NT) below.
 // 16 by default (every Intel Xe GPU has it, and Xe2 has nothing narrower), or 32 (-DQ4_SYCL_SG=32).
@@ -237,5 +244,39 @@ inline void q4s_check_kernel(sycl::queue & q, size_t nt, const char * what) {
         throw std::runtime_error(std::string("q4s_check_kernel: ") + what + " runs at most " + std::to_string(max) +
                                  " items per work-group on " + dev.get_info<sycl::info::device::name>() + ", not " +
                                  std::to_string(nt));
+    }
+}
+
+// Per-kernel lazy Rule R4 check: validates a specific kernel on (context, device) the first time it is actually
+// launched, avoiding upfront Level Zero module loads for hundreds of unused template instantiations.
+template <class Name>
+inline void q4s_check_kernel_once(sycl::queue & q, size_t nt, const char * what) {
+    struct State {
+        std::atomic<size_t>                      fast_ctx{0u};
+        std::atomic<size_t>                      fast_dev{0u};
+        std::atomic<bool>                        fast_ok{false};
+        std::mutex                               mtx;
+        std::vector<std::pair<size_t, size_t>>   checked;
+    };
+    static State st;
+    const size_t ch = std::hash<sycl::context>{}(q.get_context());
+    const size_t dh = std::hash<sycl::device>{}(q.get_device());
+    if (st.fast_ok.load(std::memory_order_acquire) &&
+        st.fast_ctx.load(std::memory_order_relaxed) == ch &&
+        st.fast_dev.load(std::memory_order_relaxed) == dh) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(st.mtx);
+    for (const auto & p : st.checked) {
+        if (p.first == ch && p.second == dh) {
+            return;
+        }
+    }
+    q4s_check_kernel<Name>(q, nt, what);
+    st.checked.emplace_back(ch, dh);
+    if (!st.fast_ok.load(std::memory_order_relaxed)) {
+        st.fast_ctx.store(ch, std::memory_order_relaxed);
+        st.fast_dev.store(dh, std::memory_order_relaxed);
+        st.fast_ok.store(true, std::memory_order_release);
     }
 }

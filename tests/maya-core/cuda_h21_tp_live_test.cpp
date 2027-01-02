@@ -1667,26 +1667,29 @@ int main() {
                     be->seq_free(s);
                     return r;
                 };
-                loaded_module_info n1{}, n2_veto{}, n2_tp{};
+                loaded_module_info n1{}, n2_mtp_tp{}, n2_tp{};
                 const auto nref = gen_nc({asym_a}, "auto", true, "", true, &n1);
                 const uint64_t nc_c0 = MultiGpuAllReduce::total_comms_created();
-                const auto nveto = gen_nc({asym_a, asym_b}, "tp", true, "", true, &n2_veto);
+                // #2526: NemoChonk with built-in MTP stays on live nc-tp (rank-0 draft + multi-rank
+                // verify/rollback) instead of vetoing TP.
+                const auto nmtp = gen_nc({asym_a, asym_b}, "tp", true, "", true, &n2_mtp_tp);
                 const uint64_t nc_c1 = MultiGpuAllReduce::total_comms_created();
                 int nv_exact = 0;
                 for (size_t i = 0; i < static_cast<size_t>(n_steps); ++i) {
-                    if (nref.toks[i] == nveto.toks[i]) ++nv_exact;
+                    if (nref.toks[i] == nmtp.toks[i]) ++nv_exact;
                 }
-                const double nv_cdiff = max_abs_diff(nveto.cont_logits_after_keep, nref.fresh_cont_logits, 64u);
-                check(nref.has_mtp && nveto.has_mtp && n2_veto.tp_vetoed && nc_c1 == nc_c0 &&
-                          nref.zero_keep_refused && nveto.zero_keep_refused &&
+                const double nv_cdiff = max_abs_diff(nmtp.cont_logits_after_keep, nref.fresh_cont_logits, 64u);
+                check(nref.has_mtp && nmtp.has_mtp && !n2_mtp_tp.tp_vetoed &&
+                          n2_mtp_tp.execution_mode == "nc-tp" && nc_c1 > nc_c0 &&
+                          nref.zero_keep_refused && nmtp.zero_keep_refused &&
                           nv_exact == n_steps &&
-                          logits_parity_ok(nveto.first_logits, nref.first_logits, 64u, 1e-4) &&
-                          logits_parity_ok(nveto.cont_logits_after_keep, nref.fresh_cont_logits, 64u, 1e-4) &&
+                          logits_parity_ok(nmtp.first_logits, nref.first_logits, 64u, 1e-4) &&
+                          logits_parity_ok(nmtp.cont_logits_after_keep, nref.fresh_cont_logits, 64u, 1e-4) &&
                           logits_parity_ok(nref.cont_logits_after_keep, nref.fresh_cont_logits, 64u, 1e-4) &&
-                          !nref.draft_before_keep.empty() && nveto.draft_before_keep == nref.draft_before_keep &&
+                          !nref.draft_before_keep.empty() && nmtp.draft_before_keep == nref.draft_before_keep &&
                           !nref.fresh_draft_after.empty() && nref.draft_after_keep == nref.fresh_draft_after &&
-                          nveto.draft_after_keep == nref.fresh_draft_after,
-                      "P0-01/P0-08/P1-13(b): real-MTP nemochonk refuses zero-row keep after skipped step_batch, matches fresh prefix (d=" +
+                          nmtp.draft_after_keep == nref.fresh_draft_after,
+                      "P0-01/P0-08/P1-13(b)/#2526: real-MTP nemochonk runs live nc-tp, refuses zero-row keep after skipped step_batch, matches fresh prefix (d=" +
                           std::to_string(nv_cdiff) + "), drafts & " +
                           std::to_string(nv_exact) + "/" + std::to_string(n_steps) + " exact");
 

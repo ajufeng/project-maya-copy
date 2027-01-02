@@ -1921,6 +1921,160 @@ Q4_DEV void q4k_gguf_inplace_gemv(const q4_item & it, unsigned char * lds, const
     const uint8_t * const wrow = live ? (a.base + off) : nullptr;
     const float * const   xr   = a.x + (int64_t) t * a.ldx;
 
+#ifdef __HIP_PLATFORM_AMD__
+#    if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__))
+    // RDNA3/3.5/4 wave32 int8 dp4a + LDS twoRows256 + 128-bit coalesced 4-superblock/burst GEMV for T_IQ2_XXS.
+    // For tall matrices (n_rows >= 3072 -> >= 192 WGs), fold 2 rows/half-warp so active WGs >= 96 (full CU fill)
+    // while halving activation quantization and LDS staging overhead.
+    if constexpr (NT == 256 && TYPE == q4::T_IQ2_XXS) {
+        if ((a.n_in & 255u) == 0u && a.n_in > 0u) {
+            const uint32_t orig_gx   = (a.n_rows + 15u) >> 4;
+            const bool     fold2     = (a.n_rows >= 3072u);
+            const uint32_t active_gx = fold2 ? ((orig_gx + 1u) >> 1) : orig_gx;
+            if ((uint32_t) it.bx() >= active_gx) {
+                return;
+            }
+            const uint32_t row1  = row + active_gx * 16u;
+            const bool     live1 = fold2 && (row1 < a.n_rows);
+            const uint8_t * const wrow1 = live1 ? (a.base + (uint64_t) row1 * a.row_bytes) : nullptr;
+
+            constexpr uint32_t kTileSb = 16u;  // 16 superblocks = 4096 elems -> single tile/barrier for n_in <= 4096
+            __shared__ uint64_t        g256_lds[256];
+            alignas(16) __shared__ int q_lds[(kTileSb * 8u) * 8u];
+            __shared__ float           d_lds[kTileSb * 8u];
+
+            const int tid = it.tid();
+            g256_lds[tid] = mq::grids.twoRows256[tid];
+
+            const int      u0       = tid >> 3;
+            const int      l8q      = tid & 7;
+            // 16 lanes/row split as 4 consecutive superblocks (sg=0..3) x 4 lanes of 128-bit loads (l4=0..3):
+            // 256B contiguous per row burst, <= 86 VGPRs for full 16 waves/SIMD occupancy.
+            const uint32_t sg       = l16 >> 2;  // 0..3
+            const uint32_t l4       = l16 & 3u;  // 0..3
+            const uint64_t lane_off = 2u + (uint64_t) l4 * 16u;
+            const uint32_t nblk     = a.n_in >> 8;
+
+            using q4w_u128_u16 = uint32_t __attribute__((ext_vector_type(4), aligned(2)));
+            auto ld128_g = [](const uint8_t * p) -> uint4 {
+                const q4w_u128_u16 v = *reinterpret_cast<const __attribute__((address_space(1))) q4w_u128_u16 *>((uintptr_t) p);
+                return make_uint4(v.x, v.y, v.z, v.w);
+            };
+            auto ld16_g = [](const uint8_t * p) -> uint16_t {
+                return *reinterpret_cast<const __attribute__((address_space(1))) uint16_t *>((uintptr_t) p);
+            };
+            auto signed4_rdna = [](uint32_t g, uint32_t b) -> uint32_t {
+                const uint32_t lo   = __umul24(b & 15u, 0x00204081u) & 0x01010101u;
+                const uint32_t mask = __builtin_amdgcn_perm(0u, 0x0000ff00u, lo);
+                return (g ^ mask) + lo;
+            };
+            auto clamp_q8 = [](float v) -> int {
+                int q = (int) q4_rintf(v);
+                return q > 127 ? 127 : (q < -127 ? -127 : q);
+            };
+
+            float acc_iq  = 0.0f;
+            float acc_iq1 = 0.0f;
+            for (uint32_t sb0 = 0u; sb0 < nblk; sb0 += kTileSb) {
+                const uint32_t sb_cnt  = (nblk - sb0 < kTileSb) ? (nblk - sb0) : kTileSb;
+                const int      nb_tile = (int) (sb_cnt * 8u);
+                const float * const xt = xr + (size_t) sb0 * 256u;
+
+                for (int b0 = 0; b0 < nb_tile; b0 += 32) {
+                    const int  u      = b0 + u0;
+                    const bool active = (u < nb_tile);
+                    float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+                    if (active) {
+                        q4w34_ld4f(xt + (size_t) (u * 32 + l8q * 4), x0, x1, x2, x3);
+                        x0 = (x0 == x0 && q4_fabsf(x0) < 3.4e38f) ? x0 : 0.0f;
+                        x1 = (x1 == x1 && q4_fabsf(x1) < 3.4e38f) ? x1 : 0.0f;
+                        x2 = (x2 == x2 && q4_fabsf(x2) < 3.4e38f) ? x2 : 0.0f;
+                        x3 = (x3 == x3 && q4_fabsf(x3) < 3.4e38f) ? x3 : 0.0f;
+                    }
+                    float amax = q4_max(q4_max(q4_fabsf(x0), q4_fabsf(x1)), q4_max(q4_fabsf(x2), q4_fabsf(x3)));
+                    amax = q4_max(amax, q4_shfl_xor(it, amax, 4));
+                    amax = q4_max(amax, q4_shfl_xor(it, amax, 2));
+                    amax = q4_max(amax, q4_shfl_xor(it, amax, 1));
+                    const float d   = amax * (1.0f / 127.0f);
+                    const float inv = (amax > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
+                    const int q0 = clamp_q8(x0 * inv);
+                    const int q1 = clamp_q8(x1 * inv);
+                    const int q2 = clamp_q8(x2 * inv);
+                    const int q3 = clamp_q8(x3 * inv);
+                    const uint32_t w = ((uint32_t) (q0 & 0xff)) |
+                                       (((uint32_t) (q1 & 0xff)) << 8) |
+                                       (((uint32_t) (q2 & 0xff)) << 16) |
+                                       (((uint32_t) (q3 & 0xff)) << 24);
+                    if (active) {
+                        q_lds[8 * u + l8q] = (int) w;
+                        if (l8q == 0) d_lds[u] = d;
+                    }
+                }
+                q4_sync(it);
+
+                if (sg < sb_cnt) {
+                    auto dot_sub = [&](uint32_t u, uint32_t idx, uint32_t aux) -> float {
+                        const float du = d_lds[u];
+                        const int4  q0 = *reinterpret_cast<const int4 *>(q_lds + 8u * u);
+                        const int4  q1 = *reinterpret_cast<const int4 *>(q_lds + 8u * u + 4u);
+                        int         id = 0;
+                        Q4_UNROLL
+                        for (int l = 0; l < 4; ++l) {
+                            const uint64_t gg  = g256_lds[(idx >> (8 * l)) & 0xffu];
+                            const uint32_t s7  = (aux >> (7 * l)) & 127u;
+                            const uint32_t sg8 = s7 | (((uint32_t) __builtin_popcount(s7) & 1u) << 7);
+                            const int      qlo = (l == 0) ? q0.x : (l == 1) ? q0.z : (l == 2) ? q1.x : q1.z;
+                            const int      qhi = (l == 0) ? q0.y : (l == 1) ? q0.w : (l == 2) ? q1.y : q1.w;
+                            id = q4_dp4a((int) signed4_rdna((uint32_t) gg, sg8), qlo, id);
+                            id = q4_dp4a((int) signed4_rdna((uint32_t) (gg >> 32), sg8 >> 4), qhi, id);
+                        }
+                        return du * (0.5f + (float) (aux >> 28)) * 0.25f * (float) id;
+                    };
+
+                    if (live) {
+                        Q4_UNROLL_N(1)
+                        for (uint32_t sbi = sg; sbi < sb_cnt; sbi += 4u) {
+                            const uint64_t sbo0 = (uint64_t) (sb0 + sbi) * 66u;
+                            const uint4    v0   = ld128_g(wrow + sbo0 + lane_off);
+                            const uint16_t dl   = ld16_g(wrow + sbo0);
+                            const uint32_t u00  = (sbi << 3) + (l4 << 1);
+                            const float    p0   = dot_sub(u00, v0.x, v0.y) + dot_sub(u00 + 1u, v0.z, v0.w);
+                            acc_iq = q4_fma(q4_f16_to_f32(dl), p0, acc_iq);
+                        }
+                    }
+                    if (live1) {
+                        Q4_UNROLL_N(1)
+                        for (uint32_t sbi = sg; sbi < sb_cnt; sbi += 4u) {
+                            const uint64_t sbo0 = (uint64_t) (sb0 + sbi) * 66u;
+                            const uint4    v0   = ld128_g(wrow1 + sbo0 + lane_off);
+                            const uint16_t dl   = ld16_g(wrow1 + sbo0);
+                            const uint32_t u00  = (sbi << 3) + (l4 << 1);
+                            const float    p0   = dot_sub(u00, v0.x, v0.y) + dot_sub(u00 + 1u, v0.z, v0.w);
+                            acc_iq1 = q4_fma(q4_f16_to_f32(dl), p0, acc_iq1);
+                        }
+                    }
+                }
+                if (sb0 + kTileSb < nblk) {
+                    q4_sync(it);
+                }
+            }
+
+            const float sum_iq = q4_sum16(it, acc_iq);
+            if (live && l16 == 0u) {
+                a.y[(int64_t) t * a.ldy + row] = sum_iq;
+            }
+            if (fold2) {
+                const float sum_iq1 = q4_sum16(it, acc_iq1);
+                if (live1 && l16 == 0u) {
+                    a.y[(int64_t) t * a.ldy + row1] = sum_iq1;
+                }
+            }
+            return;
+        }
+    }
+#    endif
+#endif
+
     float acc = 0.0f;
     if (live) {
         constexpr int  QK   = q4d<TYPE>::QK;
@@ -1937,12 +2091,28 @@ Q4_DEV void q4k_gguf_inplace_gemv(const q4_item & it, unsigned char * lds, const
             for (uint32_t bi = 0u; bi < nblk; ++bi) {
                 const uint8_t * const blk = wrow + (size_t) bi * (size_t) BB;
                 const uint32_t        b0  = bi * (uint32_t) QK;
-                for (int base = 0; base < QK; base += 16 * STEP) {
-                    float v[STEP];
-                    q4d<TYPE>::template run<STEP>(blk, base + (int) l16 * STEP, v);
-                    Q4_UNROLL
-                    for (int j = 0; j < STEP; ++j) {
-                        acc = acc + v[j] * xr[b0 + (uint32_t) (base + (int) l16 * STEP + j)];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+                if constexpr (TYPE == q4::T_IQ4_XS) {
+                    // the loop below, not fully unrolled: ptxas 12.4 does not finish on that body for sm_61 at -O2, -O3
+                    Q4_UNROLL_N(4)
+                    for (int base = 0; base < QK; base += 16 * STEP) {
+                        float v[STEP];
+                        q4d<TYPE>::template run<STEP>(blk, base + (int) l16 * STEP, v);
+                        Q4_UNROLL
+                        for (int j = 0; j < STEP; ++j) {
+                            acc = acc + v[j] * xr[b0 + (uint32_t) (base + (int) l16 * STEP + j)];
+                        }
+                    }
+                } else
+#endif
+                {
+                    for (int base = 0; base < QK; base += 16 * STEP) {
+                        float v[STEP];
+                        q4d<TYPE>::template run<STEP>(blk, base + (int) l16 * STEP, v);
+                        Q4_UNROLL
+                        for (int j = 0; j < STEP; ++j) {
+                            acc = acc + v[j] * xr[b0 + (uint32_t) (base + (int) l16 * STEP + j)];
+                        }
                     }
                 }
             }

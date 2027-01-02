@@ -187,7 +187,8 @@ size_t             q4s_xmx_pf_tc_bytes(const q4a_mm & a, int32_t n_exp_hint = 0,
 size_t             q4s_xmx_pf_tc_min_bytes(const q4a_mm & a, int32_t n_exp_hint = 0);
 void               q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes,
                                  bool reuse_x = false, int32_t n_exp_hint = 0, size_t l2_bytes = 0, int32_t x_div = 1,
-                                 bool reuse_slab = false, int32_t * live_slabs_io = nullptr, bool recording = false);
+                                 bool reuse_slab = false, int32_t * live_slabs_io = nullptr, bool recording = false,
+                                 bool swiglu_inplace = false);
 size_t             q4s_xmx_head_mm_tc_bytes(const q4_wdesc & w, int32_t H, int32_t T);
 bool               q4s_xmx_head_mm_tc(sycl::queue & q, const q4_wdesc & w, int32_t H, int32_t T, const float * x,
                                       int32_t ldx_h, float * out, int32_t ldy_h, void * scratch, size_t scratch_bytes,
@@ -203,7 +204,8 @@ bool               q4s_xmx_moe_grouped_proj(sycl::queue & q, const q4_wdesc & w,
                                             bool x_per_slot, float * y, int32_t ldy, void * scratch,
                                             size_t scratch_bytes, size_t l2_bytes = 0, bool reuse_dispatch = false,
                                             bool reuse_x = false, q4s_xmx_moe_prep * prep = nullptr,
-                                            uint64_t scratch_gen = 0, bool recording = false);
+                                            uint64_t scratch_gen = 0, bool recording = false,
+                                            bool swiglu_inplace = false);
 size_t             q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a, size_t l2_bytes = 0);
 void               q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes,
                                      size_t l2_bytes = 0);
@@ -229,7 +231,7 @@ inline void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, boo
 inline size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t = 0, size_t = 0, const sycl::queue * = nullptr) { return 0; }
 inline size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm &, int32_t = 0) { return 0; }
 inline void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool = false, int32_t = 0, size_t = 0,
-                            int32_t = 1, bool = false, int32_t * = nullptr, bool = false) {
+                            int32_t = 1, bool = false, int32_t * = nullptr, bool = false, bool = false) {
     throw q4::error("q4s_xmx_pf_tc: not built");
 }
 inline size_t q4s_xmx_head_mm_tc_bytes(const q4_wdesc &, int32_t, int32_t) { return 0; }
@@ -248,7 +250,7 @@ inline bool q4s_xmx_moe_grouped_can_run(sycl::queue &, const q4_wdesc &, int32_t
 inline bool q4s_xmx_moe_grouped_proj(sycl::queue &, const q4_wdesc &, int32_t, int32_t, int32_t, const int32_t *,
                                      const float *, int32_t, bool, float *, int32_t, void *, size_t, size_t = 0,
                                      bool = false, bool = false, q4s_xmx_moe_prep * = nullptr, uint64_t = 0,
-                                     bool = false) {
+                                     bool = false, bool = false) {
     return false;
 }
 inline size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &, size_t = 0) { return 0; }
@@ -661,6 +663,8 @@ inline void xmx_hcmix4_body(const q4_item & it, unsigned char * lds, const tc_hc
 // Direct-global 2D-block-load XMX Grouped MoE HGEMM:
 //   - 128 x 64 tile, 8 sub-groups = 128 threads (4 x 2 grid, 32 x 32 per SG), ZERO SLM in K-loop, ZERO WG barriers.
 //   - Single fa fragment register (zero GRF spills), per-SG early exit on partial tiles (ct >= ncol), 4 KiB epilogue SLM.
+//   - SWIGLU_INPLACE fuses silu(gate) * up directly into mm.y (requiring only lda >= n_ff, zero extra SwiGLU pass).
+template <bool SWIGLU_INPLACE = false>
 inline void xmx_pf_hgemm_body(const q4_item & it, unsigned char * lds, const pf_hgemm_args & a) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     using half_t = sycl::half;
@@ -669,9 +673,14 @@ inline void xmx_pf_hgemm_body(const q4_item & it, unsigned char * lds, const pf_
     if (ti >= a.slab_t1[a.slab_idx] || ti >= a.mm.n_tiles) {
         return;
     }
+    const int e     = (int) a.mm.tiles[3 * ti + 0];
     const int e_loc = a.tile_eloc[ti];
     const int col0  = (int) a.mm.tiles[3 * ti + 1];
     const int ncol  = (int) a.mm.tiles[3 * ti + 2];
+    if (e < 0 || a.mm.max_experts <= 0 || e >= a.mm.max_experts ||
+        (a.mm.w.experts != nullptr && a.mm.w.experts[e] == nullptr)) {
+        return;
+    }
     if (e_loc < 0 || col0 < 0 || ncol <= 0 || ncol > Q4_SYCL_PF_BN ||
         (int64_t) col0 + (int64_t) ncol > (int64_t) a.mm.T) {
         return;
@@ -759,29 +768,79 @@ inline void xmx_pf_hgemm_body(const q4_item & it, unsigned char * lds, const pf_
         }
     }
 
-    // Coalesced epilogue: 8 SGs * 128 floats = 4 KiB SLM
-    float *       buf    = reinterpret_cast<float *>(lds) + (size_t) sgi * 128;
-    const float * inv_wr = a.inv_wr + (int64_t) e_loc * a.nr_pad;
-    const bool    is_f8  = a.is_f8 != 0;
-    const int     r_l    = ln & 7;
-    const int     n_end  = do_n1 ? 2 : 1;
-    Q4_UNROLL
-    for (int m = 0; m < 4; ++m) {
-        const int   gr  = row0 + rt + 8 * m + r_l;
-        const float iwr = gr < a.mm.w.n_out ? inv_wr[gr] : 0.0f;
-        for (int n = 0; n < n_end; ++n) {
+    // Coalesced epilogue: 8 SGs * 128 floats = 4 KiB SLM.
+    // Load cols[t] and inv_cs[t] once per n-tile across all 4 m-tiles (4x fewer metadata loads).
+    float *       buf      = reinterpret_cast<float *>(lds) + (size_t) sgi * 128;
+    const float * inv_wr   = a.inv_wr + (int64_t) e_loc * a.nr_pad;
+    const bool    is_f8    = a.is_f8 != 0;
+    const int     r_l      = ln & 7;
+    const int     n_end    = do_n1 ? 2 : 1;
+    const int     slot_lim = (a.mm.tiles != nullptr && a.mm.max_slots > 0) ? a.mm.max_slots : a.mm.T;
+    for (int n = 0; n < n_end; ++n) {
+        int   slot_k[8];
+        int   t_k[8];
+        float ics_k[8];
+        Q4_UNROLL
+        for (int k = 0; k < 8; ++k) {
+            const int c_l = 2 * k + (ln >> 3);
+            const int c   = ct + 16 * n + c_l;
+            const int t   = col0 + c;
+            if (c < ncol && t < a.mm.T) {
+                const int col = a.mm.cols != nullptr ? a.mm.cols[t] : t;
+                slot_k[k]     = (col >= 0 && col < slot_lim) ? col : -1;
+                t_k[k]        = t;
+                ics_k[k]      = a.inv_cs[t];
+            } else {
+                slot_k[k] = -1;
+                t_k[k]    = 0;
+                ics_k[k]  = 0.0f;
+            }
+        }
+        Q4_UNROLL
+        for (int m = 0; m < 4; ++m) {
+            const int   gr  = row0 + rt + 8 * m + r_l;
+            const float iwr = gr < a.mm.w.n_out ? inv_wr[gr] : 0.0f;
             mx::joint_matrix_store(
                 sg, acc[m][n],
                 sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(buf), 8,
                 mx::layout::col_major);
             sycl::group_barrier(sg);
-            Q4_UNROLL
-            for (int k = 0; k < 8; ++k) {
-                const int c_l = 2 * k + (ln >> 3);
-                const int c   = ct + 16 * n + c_l;
-                const int t   = col0 + c;
-                if (gr < a.mm.w.n_out && c < ncol && t < a.mm.T) {
-                    q4k_tc_store(a.mm, gr, t, buf[c_l * 8 + r_l] * iwr * a.inv_cs[t], is_f8);
+            if (gr < a.mm.w.n_out) {
+                Q4_UNROLL
+                for (int k = 0; k < 8; ++k) {
+                    const int slot = slot_k[k];
+                    if (slot >= 0) {
+                        const int c_l = 2 * k + (ln >> 3);
+                        float     v   = buf[c_l * 8 + r_l] * iwr * ics_k[k];
+                        if constexpr (SWIGLU_INPLACE) {
+                            if (is_f8) {
+                                v = v * a.mm.w.scale;
+                            }
+                            if (a.mm.epi == q4_epi_scale) {
+                                v = v * a.mm.alpha;
+                            }
+                            float * dst = a.mm.y + (int64_t) slot * a.mm.ldy + gr;
+                            *dst        = q4x_silu(*dst) * v;
+                        } else {
+                            if (is_f8) {
+                                v = v * a.mm.w.scale;
+                            }
+                            if (a.mm.epi == q4_epi_scale) {
+                                v = v * a.mm.alpha;
+                            } else if (a.mm.epi == q4_epi_col) {
+                                v = v * a.mm.col_scale[t_k[k]];
+                            } else if (a.mm.epi == q4_epi_scale_silu_lo) {
+                                v = v * a.mm.alpha;
+                                if (gr < a.mm.n_lo) {
+                                    v = q4x_silu(v);
+                                } else if (a.mm.y2 != nullptr) {
+                                    a.mm.y2[(int64_t) slot * a.mm.ldy2 + (gr - a.mm.n_lo)] = v;
+                                    continue;
+                                }
+                            }
+                            a.mm.y[(int64_t) slot * a.mm.ldy + gr] = v;
+                        }
+                    }
                 }
             }
             sycl::group_barrier(sg);

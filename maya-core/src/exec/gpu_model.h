@@ -485,6 +485,7 @@ public:
         bool replicate_shared_experts = true;    // shared experts, norms, routers replicated across TP ranks
         bool head_tp = false;
         bool dflash2_bias = false;                    // homogeneous LM head sharding (guarded by DFly2.1)
+        bool hybrid_experts = false;                  // modulo per-rank ExpertPool VRAM+RAM hybrid TP
         bool head_tp_dfly2_guard = false;        // true when DFly2.1 forced head_tp=false
         uint32_t vocab_begin = 0;                // [vocab_begin, vocab_end) when head_tp == true
         uint32_t vocab_end = 0;
@@ -503,6 +504,7 @@ public:
         uint32_t n_expert_used = 0;
         uint32_t n_vocab = 0;
         uint64_t expert_bytes_per_layer = 0;
+        uint64_t routed_expert_bytes_total = 0;
         uint64_t dense_bytes_total = 0;
         bool has_shared_experts = false;
     };
@@ -880,9 +882,37 @@ public:
                                        float *local_max_val_out, uint32_t *local_best_id_out,
                                        std::vector<float> *local_logits_out);
 
-    // H42e2: GLM-5.3-Flash intra-layer TP=2..8 hooks + whole-step TP CUDA Graph.
+    // H42e2: GLM-5.3-Flash intra-layer TP=2..8 hooks + whole-step TP CUDA Graph + hybrid VRAM+RAM TP=2.
     bool glm53_tp_can_shard(uint32_t tp_degree) const;
     uint32_t glm53_n_trunk() const;
+    bool glm53_tp_hybrid_experts() const;
+    bool glm53_tp_mtp_active() const;
+    bool glm53_layer_is_dense(uint32_t il) const;
+    uint32_t glm53_n_ff() const;
+    uint32_t glm53_n_expert_used() const;
+    float glm53_swiglu_clamp_exp() const;
+    int32_t glm53_pool_group_id(uint32_t il) const;
+    bool glm53_pool_group_fused_gu(uint32_t il) const;
+    const maya::exec::ExpertPool *glm53_expert_pool_ptr() const;
+    maya::exec::CpuRamExpertLane *glm53_ensure_cpu_ram_lane();
+    void glm53_tp_ensure_pcie_calibrated();
+    void glm53_tp_layer_post_attn_and_route(uint32_t il, uint32_t count, bool has_hc_a, bool &has_hc_f);
+    std::pair<float *, uint64_t> glm53_tp_layer_moe_vram_only(uint32_t il, uint32_t count,
+                                                              const int32_t *h_vram_sel_override = nullptr);
+    bool glm53_tp_layer_moe_dma_split(uint32_t il, uint32_t count, const int32_t *h_sel,
+                                      const uint8_t *cpu_only_mask, std::pair<float *, uint64_t> &ar_out);
+    void glm53_tp_stage_route_to_host(uint32_t il, uint32_t count,
+                                      const float **h_x_out, const int32_t **h_sel_out, const float **h_wts_out);
+    void glm53_tp_add_cpu_partial(const float *h_cpu_sum, uint32_t count);
+    void glm53_tp_queue_moe_swaps(uint32_t il, const int32_t *h_sel, size_t n_sel, uint32_t max_swaps = 1u,
+                                  double min_heat_margin = 4.0);
+    bool glm53_tp_mtp_ready(uint32_t last_token, uint32_t &n_keep_out) const;
+    void glm53_tp_mtp_prepare_draft(uint32_t n_keep, uint32_t depth_cap);
+    std::pair<float *, uint64_t> glm53_tp_mtp_attn(uint32_t token, uint32_t mtp_pos, bool first_step);
+    void glm53_tp_mtp_post_attn_and_route(bool stage_host = true);
+    std::pair<float *, uint64_t> glm53_tp_mtp_moe_vram_only();
+    void glm53_tp_mtp_stage_route_to_host(const float **h_x_out, const int32_t **h_sel_out, const float **h_wts_out);
+    void glm53_tp_mtp_finish_draft_step(uint32_t &next_tok_out, float &prob_out, bool is_head, float p_min);
     bool glm53_tp_can_capture_graph() const;
     maya::exec::StepGraphKey glm53_tp_graph_key(uint64_t comm_gen = 0u) const;
     maya::exec::StepGraphKey glm53_tp_graph_key(bool want_argmax, bool want_logits,
@@ -1093,6 +1123,14 @@ void run_glm53_tp_step(q4_dev_ops &ops,
                        std::vector<int32_t> *argmax_all_out = nullptr,
                        bool record_window = false,
                        uint64_t coord_gen = 0u);
+
+// Live TP=2..8 built-in MTP drafter (blk.45) for hybrid GLM-5.3-Flash.
+int32_t run_glm53_tp_draft_mtp(q4_dev_ops &ops,
+                               const std::vector<gpu_model *> &tp_ranks,
+                               const std::vector<int> &tp_devs,
+                               maya::exec::MultiGpuAllReduce &comm,
+                               uint32_t last_token, int32_t n_max, float p_min,
+                               std::vector<int32_t> &tokens_out, std::vector<float> &p_out);
 
 // P2.3: Testable cgroup v2 mountinfo/namespace-relative headroom parser & per-source buffered range tracker.
 enum class EngramCgroupReadStatus : uint8_t {

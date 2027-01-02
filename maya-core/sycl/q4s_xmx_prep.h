@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_xmx_prep.h - Shared POD argument structs and launchers for XMX F16 prep/dequant kernels (compiled for all
@@ -139,6 +141,7 @@ struct pf_hgemm_args {
     int32_t          nr_pad;
     int32_t          ldk;
     int32_t          is_f8;
+    int32_t          swiglu_inplace = 0;
 };
 
 }  // namespace q4s_xmx

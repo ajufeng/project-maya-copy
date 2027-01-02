@@ -2313,6 +2313,51 @@ MultiGpuPlan plan_multi_gpu_topology(const std::vector<DeviceBudget> &devs, cons
         return tp_owners_fit(all_ranks, /*head_helper=*/-1, worker_executes_head_tp);
     };
 
+    // Hybrid TP VRAM+RAM routed expert fit check (modulo per-rank ownership for glm53):
+    // verifies that fixed dense + sharded non-routed weights + head + >= 4 GiB hot-expert/scratch
+    // room fit on every TP rank, and that aggregate remaining VRAM + host RAM budget covers all
+    // routed experts without disk spill.
+    auto hybrid_tp_owners_fit = [&]() -> bool {
+        if (!in.allow_hybrid_tp || in.module_id != "glm53" || n_dev < 2u || in.routed_expert_bytes_total == 0ull) {
+            return false;
+        }
+        const uint64_t non_routed_sharded =
+            (total_exp_bytes > in.routed_expert_bytes_total) ? (total_exp_bytes - in.routed_expert_bytes_total) : 0ull;
+        const uint64_t non_routed_per_w = ceil_div_u64(non_routed_sharded, n_dev);
+        const uint64_t eh_sum           = checked_add_u64(in.layer_in.embed_bytes, in.layer_in.head_bytes);
+        const uint64_t trunk_dense =
+            (in.dense_bytes_total >= eh_sum && eh_sum > 0ull) ? (in.dense_bytes_total - eh_sum) : in.dense_bytes_total;
+        constexpr uint64_t kMinHotExpertAndScratchRoom = 4ull << 30;
+        uint64_t agg_expert_vram = 0ull;
+        for (uint32_t d = 0u; d < n_dev; ++d) {
+            const DeviceBudget &wd = devs[d];
+            const uint64_t head_b  = (d == 0u) ? in.layer_in.head_bytes : 0ull;
+            const uint64_t fixed   = checked_add_u64(checked_add_u64(trunk_dense, non_routed_per_w), head_b);
+            if (has_known_vram(wd)) {
+                if (wd.usable_vram < checked_add_u64(fixed, kMinHotExpertAndScratchRoom)) {
+                    return false;
+                }
+                const uint64_t room = wd.usable_vram - fixed;
+                const uint64_t exp_room = (room > (2ull << 30)) ? (room - (2ull << 30)) : 0ull;
+                agg_expert_vram = checked_add_u64(agg_expert_vram, exp_room);
+            } else {
+                agg_expert_vram = in.routed_expert_bytes_total;
+            }
+        }
+        if (in.host_ram_budget_bytes > 0ull &&
+            checked_add_u64(agg_expert_vram, in.host_ram_budget_bytes) < in.routed_expert_bytes_total) {
+            return false;
+        }
+        return true;
+    };
+
+    auto build_hybrid_tp = [&]() -> MultiGpuPlan {
+        MultiGpuPlan p = build_tp();
+        p.hybrid_tp_experts = true;
+        p.summary += "[hybrid-ep=mod]";
+        return p;
+    };
+
     const bool explicit_ds4_rh = is_explicit_ds4_rhelper(in);
     if (mode == "tp") {
         if (!tp_in_scope) {
@@ -2333,6 +2378,9 @@ MultiGpuPlan plan_multi_gpu_topology(const std::vector<DeviceBudget> &devs, cons
         if (check_tp_eligible(n_dev)) {
             if (full_tp_owners_fit()) {
                 return finalize_plan_meta(build_tp());
+            }
+            if (hybrid_tp_owners_fit()) {
+                return finalize_plan_meta(build_hybrid_tp());
             }
             tp_vetoed_any      = true;
             tp_veto_reason_str = "vram_overflow(tp=" + std::to_string(n_dev) + ")";
@@ -2381,6 +2429,9 @@ MultiGpuPlan plan_multi_gpu_topology(const std::vector<DeviceBudget> &devs, cons
         (in.n_expert >= n_dev || in.n_head >= n_dev)) {
         if (full_tp_owners_fit() && check_tp_eligible(n_dev)) {
             return finalize_plan_meta(build_tp());
+        }
+        if (hybrid_tp_owners_fit() && check_tp_eligible(n_dev)) {
+            return finalize_plan_meta(build_hybrid_tp());
         }
     }
     if (try_build_tp_with_helper()) {

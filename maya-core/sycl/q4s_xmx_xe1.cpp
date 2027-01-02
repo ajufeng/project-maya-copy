@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_xmx_xe1.cpp - Intel Xe1 / Alchemist (acm_g10 A770/A750/A580, acm_g11 A380, acm_g12) SG=8 AOT XMX GEMM kernels
@@ -15,7 +17,7 @@
 
 template <bool FP22> class q4s_k_xe1_hgemm;
 class q4s_k_xe1_hcmix4;
-class q4s_k_xe1_pf_hgemm;
+template <bool SWIGLU_INPLACE> class q4s_k_xe1_pf_hgemm;
 
 namespace {
 
@@ -278,6 +280,7 @@ inline void xe1_hcmix4_body(const q4_item & it, unsigned char * lds, const q4s_x
     }
 }
 
+template <bool SWIGLU_INPLACE = false>
 inline void xe1_pf_hgemm_body(const q4_item & it, unsigned char * lds, const q4s_xmx::pf_hgemm_args & a) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     using half_t = sycl::half;
@@ -286,9 +289,14 @@ inline void xe1_pf_hgemm_body(const q4_item & it, unsigned char * lds, const q4s
     if (ti >= a.slab_t1[a.slab_idx] || ti >= a.mm.n_tiles) {
         return;
     }
+    const int e     = (int) a.mm.tiles[3 * ti + 0];
     const int e_loc = a.tile_eloc[ti];
     const int col0  = (int) a.mm.tiles[3 * ti + 1];
     const int ncol  = (int) a.mm.tiles[3 * ti + 2];
+    if (e < 0 || a.mm.max_experts <= 0 || e >= a.mm.max_experts ||
+        (a.mm.w.experts != nullptr && a.mm.w.experts[e] == nullptr)) {
+        return;
+    }
     if (e_loc < 0 || col0 < 0 || ncol <= 0 || ncol > 64 ||
         (int64_t) col0 + (int64_t) ncol > (int64_t) a.mm.T) {
         return;
@@ -395,7 +403,23 @@ inline void xe1_pf_hgemm_body(const q4_item & it, unsigned char * lds, const q4s
                 const int c = ct + 8 * n + c_l;
                 const int t = col0 + c;
                 if (gr < a.mm.w.n_out && c < ncol && t < a.mm.T) {
-                    q4k_tc_store(a.mm, gr, t, buf[c_l * 8 + ln] * iwr * a.inv_cs[t], is_f8);
+                    if constexpr (SWIGLU_INPLACE) {
+                        const int slot_lim = (a.mm.tiles != nullptr && a.mm.max_slots > 0) ? a.mm.max_slots : a.mm.T;
+                        const int slot     = a.mm.cols != nullptr ? a.mm.cols[t] : t;
+                        if (slot >= 0 && slot < slot_lim) {
+                            float v = buf[c_l * 8 + ln] * iwr * a.inv_cs[t];
+                            if (is_f8) {
+                                v = v * a.mm.w.scale;
+                            }
+                            if (a.mm.epi == q4_epi_scale) {
+                                v = v * a.mm.alpha;
+                            }
+                            float * dst = a.mm.y + (int64_t) slot * a.mm.ldy + gr;
+                            *dst        = q4x_silu(*dst) * v;
+                        }
+                    } else {
+                        q4k_tc_store(a.mm, gr, t, buf[c_l * 8 + ln] * iwr * a.inv_cs[t], is_f8);
+                    }
                 }
             }
             sycl::group_barrier(sg);
@@ -404,6 +428,7 @@ inline void xe1_pf_hgemm_body(const q4_item & it, unsigned char * lds, const q4s
 }
 
 template <bool FP22> void launch_xe1_hgemm(sycl::queue & q, const q4s_xmx::tc_gemm_args & a) {
+    q4s_check_kernel_once<q4s_k_xe1_hgemm<FP22>>(q, q4s_xe1_nt, FP22 ? "q4s_xe1_hgemm<FP22>" : "q4s_xe1_hgemm<F16>");
     constexpr int    BN  = FP22 ? 32 : 64;
     const size_t     gx  = (size_t) ((a.n_rows + 63) / 64);
     const size_t     gy  = (size_t) ((a.mm.T + BN - 1) / BN);
@@ -491,6 +516,7 @@ void q4s_xe1_hgemm(sycl::queue & q, const q4s_xmx::tc_gemm_args & a, bool fp22) 
 }
 
 void q4s_xe1_hcmix4(sycl::queue & q, const q4s_xmx::tc_hcmix_args & a) {
+    q4s_check_kernel_once<q4s_k_xe1_hcmix4>(q, q4s_xe1_nt, "q4s_xe1_hcmix4");
     const size_t gx = (size_t) ((a.n_embd + 31) / 32);
     const size_t gy = (size_t) ((a.T + 63) / 64);
     q.submit([&](sycl::handler & h) {
@@ -502,16 +528,27 @@ void q4s_xe1_hcmix4(sycl::queue & q, const q4s_xmx::tc_hcmix_args & a) {
     });
 }
 
-void q4s_xe1_pf_hgemm(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t max_tiles_slab) {
+template <bool SWIGLU_INPLACE>
+static void launch_xe1_pf_hgemm_t(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t max_tiles_slab) {
+    q4s_check_kernel_once<q4s_k_xe1_pf_hgemm<SWIGLU_INPLACE>>(
+        q, q4s_xe1_nt, SWIGLU_INPLACE ? "q4s_xe1_pf_hgemm<SWIGLU>" : "q4s_xe1_pf_hgemm");
     const size_t gx = (size_t) ((a.mm.w.n_out + 63) / 64);
     const size_t gy = (size_t) max_tiles_slab;
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(q4s_xe1_lds_f16), h);
-        h.parallel_for<q4s_k_xe1_pf_hgemm>(q4s_range(gx, gy, 1, q4s_xe1_nt),
-                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL_XE1(q4s_xe1_nt) {
-                                               xe1_pf_hgemm_body(q4_item(ndi), q4s_lds_ptr(l), a);
-                                           });
+        h.parallel_for<q4s_k_xe1_pf_hgemm<SWIGLU_INPLACE>>(
+            q4s_range(gx, gy, 1, q4s_xe1_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL_XE1(q4s_xe1_nt) {
+                xe1_pf_hgemm_body<SWIGLU_INPLACE>(q4_item(ndi), q4s_lds_ptr(l), a);
+            });
     });
+}
+
+void q4s_xe1_pf_hgemm(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t max_tiles_slab) {
+    if (a.swiglu_inplace != 0) {
+        launch_xe1_pf_hgemm_t<true>(q, a, max_tiles_slab);
+    } else {
+        launch_xe1_pf_hgemm_t<false>(q, a, max_tiles_slab);
+    }
 }
 
 void q4s_xe1_check(sycl::queue & q) {
@@ -521,7 +558,8 @@ void q4s_xe1_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_xe1_hgemm<false>>(q, q4s_xe1_nt, "q4s_xe1_hgemm<F16>");
     q4s_check_kernel<q4s_k_xe1_hgemm<true>>(q, q4s_xe1_nt, "q4s_xe1_hgemm<FP22>");
     q4s_check_kernel<q4s_k_xe1_hcmix4>(q, q4s_xe1_nt, "q4s_xe1_hcmix4");
-    q4s_check_kernel<q4s_k_xe1_pf_hgemm>(q, q4s_xe1_nt, "q4s_xe1_pf_hgemm");
+    q4s_check_kernel<q4s_k_xe1_pf_hgemm<false>>(q, q4s_xe1_nt, "q4s_xe1_pf_hgemm");
+    q4s_check_kernel<q4s_k_xe1_pf_hgemm<true>>(q, q4s_xe1_nt, "q4s_xe1_pf_hgemm<SWIGLU>");
 }
 
 #else

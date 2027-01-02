@@ -562,14 +562,16 @@ int main() {
         }
     }
 
-    // P6-HF1 Fix 3: Simulated consumer PCIe Access=1, NativeAtomic=0 must keep full P2P direct,
-    // graph barrier, device sync, bit-identical allreduce, and bounded timeout fault latching with 0 remote atomic probes.
+    // #1890 consumer PCIe/PCH safety contract:
+    // Simulated Access=1, NativeAtomic=0 must launch 0 cross-BAR1 atomic probes, avoid P2pA2aDirect /
+    // non-atomic 2PC / cross-BAR1 kernel reads / host-mapped spin fault memory, select posted-write
+    // P2pA2aCopy (cudaMemcpyPeerAsync push), and produce bit-identical accurate all_reduce results!
     if (homog.size() >= 2u) {
         std::vector<int> sub2(homog.begin(), homog.begin() + 2u);
         bool pair_has_p2p_access = false;
         {
             TpA2aCommunicator base_p2p(sub2, 1024u, AllReduceMode::Auto);
-            pair_has_p2p_access = base_p2p.full_p2p_mesh();
+            pair_has_p2p_access = base_p2p.full_p2p_copy_mesh() || base_p2p.full_p2p_mesh();
         }
         if (pair_has_p2p_access) {
             q4g_peer_invalidate_all();
@@ -578,71 +580,35 @@ int main() {
             {
                 TpA2aCommunicator na(sub2, 16384u, AllReduceMode::Auto);
                 const uint64_t atom1 = q4g_tp_test_atomic_probe_launch_count();
-                const bool caps_ok = (atom1 == atom0) && na.full_p2p_mesh() &&
-                                     na.effective_mode() == AllReduceMode::P2pA2aDirect &&
-                                     na.uses_non_atomic_2pc() &&
-                                     na.supports_rank_device_sync(4096u) &&
-                                     na.supports_graph_barrier();
-                check(caps_ok, "P6-HF1 Fix3 live GPU Access=1 NativeAtomic=0 keeps P2pA2aDirect + bar_ready + device_sync_ready (0 atomic probes)");
+                const bool caps_ok = (atom1 == atom0) &&
+                                     na.effective_mode() == AllReduceMode::P2pA2aCopy &&
+                                     !na.uses_non_atomic_2pc() &&
+                                     !na.supports_rank_device_sync(4096u) &&
+                                     !na.supports_graph_barrier();
+                check(caps_ok, "#1890 live GPU Access=1 NativeAtomic=0 selects posted-write P2pA2aCopy with 0 atomic probes and 0 direct spin barriers");
 
-                if (na.full_p2p_mesh()) {
-                    const size_t n_na = 4096u;
-                    DevBufs b(sub2, n_na);
-                    std::vector<float> in0(n_na), in1(n_na), out0(n_na), out1(n_na);
-                    std::vector<double> ref(n_na, 0.0);
-                    for (size_t i = 0; i < n_na; ++i) {
-                        in0[i] = frand();
-                        in1[i] = frand();
-                        ref[i] = (double) in0[i] + (double) in1[i];
-                    }
-                    tp_copy_h2d(sub2[0], b.in[0], in0.data(), n_na * sizeof(float));
-                    tp_copy_h2d(sub2[1], b.in[1], in1.data(), n_na * sizeof(float));
-                    na.all_reduce({b.in[0], b.in[1]}, b.out, n_na);
-                    na.sync_all();
-                    tp_copy_d2h(sub2[0], out0.data(), b.out[0], n_na * sizeof(float));
-                    tp_copy_d2h(sub2[1], out1.data(), b.out[1], n_na * sizeof(float));
-                    const bool ar_ok = bit_identical(out0, out1) && cosine_sim(out0, ref) > 0.9999;
-                    check(ar_ok, "P6-HF1 Fix3 live Access=1 NativeAtomic=0 P2pA2aDirect all_reduce bit-identical & accurate");
-
-                    if (na.supports_graph_barrier()) {
-                        const std::vector<void *> null_streams(sub2.size(), nullptr);
-                        std::vector<float> sentinel(n_na, -7654.25f);
-                        tp_copy_h2d(sub2[0], b.out[0], sentinel.data(), n_na * sizeof(float));
-                        na.set_barrier_timeout_ticks(8000000ULL);
-                        na.set_test_emu_single_rank_launch(true);
-                        na.graph_barrier_begin_step(null_streams, 1u);
-                        // Omit rank 1 -> guaranteed non-atomic 2PC timeout abort + fault latch + sentinel untouched!
-                        na.graph_barrier_all_reduce_rank(0, nullptr, b.in[0], b.out[0], n_na, 0u, nullptr);
-                        na.set_test_emu_single_rank_launch(false);
-                        bool na_sync_threw = false;
-                        try {
-                            na.sync_all();
-                        } catch (const std::runtime_error &) {
-                            na_sync_threw = true;
-                        }
-                        tp_copy_d2h(sub2[0], out0.data(), b.out[0], n_na * sizeof(float));
-                        BarrierFaultInfo fi{};
-                        const bool faulted = na.check_barrier_fault(&fi);
-                        const bool sent_ok = bit_identical(out0, sentinel);
-                        check(na_sync_threw && faulted && fi.rank == 0u && fi.peer == 1u && sent_ok,
-                              "P6-HF1 Fix3 live Access=1 NativeAtomic=0 graph barrier timeout latches fault & preserves dst");
-
-                        // Clear fault + timeout and verify healthy 2-rank non-atomic 2PC barrier succeeds!
-                        na.clear_fault_and_reset();
-                        na.set_barrier_timeout_ticks(0ULL);
-                        na.graph_barrier_begin_step(null_streams, 1u);
-                        std::thread t0([&]() { na.graph_barrier_all_reduce_rank(0, nullptr, b.in[0], b.out[0], n_na, 0u, nullptr); });
-                        std::thread t1([&]() { na.graph_barrier_all_reduce_rank(1, nullptr, b.in[1], b.out[1], n_na, 0u, nullptr); });
-                        t0.join();
-                        t1.join();
-                        na.sync_all();
-                        tp_copy_d2h(sub2[0], out0.data(), b.out[0], n_na * sizeof(float));
-                        tp_copy_d2h(sub2[1], out1.data(), b.out[1], n_na * sizeof(float));
-                        const bool ok2 = !na.check_barrier_fault(nullptr) && bit_identical(out0, out1) &&
-                                         cosine_sim(out0, ref) > 0.9999;
-                        check(ok2, "P6-HF1 Fix3 live Access=1 NativeAtomic=0 healthy graph barrier clears fault & matches exact sum");
-                    }
+                const size_t n_na = 4096u;
+                DevBufs b(sub2, n_na);
+                std::vector<float> in0(n_na), in1(n_na), out0(n_na), out1(n_na);
+                std::vector<double> ref(n_na, 0.0);
+                for (size_t i = 0; i < n_na; ++i) {
+                    in0[i] = frand();
+                    in1[i] = frand();
+                    ref[i] = (double) in0[i] + (double) in1[i];
                 }
+                tp_copy_h2d(sub2[0], b.in[0], in0.data(), n_na * sizeof(float));
+                tp_copy_h2d(sub2[1], b.in[1], in1.data(), n_na * sizeof(float));
+                na.all_reduce({b.in[0], b.in[1]}, b.out, n_na);
+                na.sync_all();
+                tp_copy_d2h(sub2[0], out0.data(), b.out[0], n_na * sizeof(float));
+                tp_copy_d2h(sub2[1], out1.data(), b.out[1], n_na * sizeof(float));
+                const bool ar_ok = bit_identical(out0, out1) && cosine_sim(out0, ref) > 0.9999;
+                check(ar_ok, "#1890 live Access=1 NativeAtomic=0 P2pA2aCopy posted-push all_reduce bit-identical & accurate");
+
+                // Also test explicit P2pA2aDirect fallback on NativeAtomic=0: MUST safely fall back to P2pA2aCopy.
+                TpA2aCommunicator na_dir(sub2, 16384u, AllReduceMode::P2pA2aDirect);
+                check(na_dir.effective_mode() == AllReduceMode::P2pA2aCopy && !na_dir.supports_graph_barrier(),
+                      "#1890 live Access=1 NativeAtomic=0 downgrades explicit P2pA2aDirect to posted-write P2pA2aCopy");
             }
             q4g_tp_test_set_force_unsupported_atomic_link(false);
             q4g_peer_invalidate_all();

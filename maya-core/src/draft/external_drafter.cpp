@@ -798,8 +798,10 @@ std::unique_ptr<DSparkXs2Loader> DSparkXs2Loader::parse_from_manifest(
                 const double dv = kv.second->num;
                 const int64_t iv = static_cast<int64_t>(dv);
                 out->cfg_.raw_config[kv.first] = std::to_string(iv);
-                if (kv.first == "dspark_block_size") out->cfg_.block_size = static_cast<uint32_t>(std::max<int64_t>(1, iv));
-                else if (kv.first == "dspark_noise_token_id") out->cfg_.noise_token_id = static_cast<int32_t>(iv);
+                if (kv.first == "dspark_block_size") {
+                    out->cfg_.block_size = static_cast<uint32_t>(std::max<int64_t>(1, iv));
+                    out->cfg_.block_size_from_file = true;
+                } else if (kv.first == "dspark_noise_token_id") out->cfg_.noise_token_id = static_cast<int32_t>(iv);
                 else if (kv.first == "dspark_markov_rank") out->cfg_.markov_rank = static_cast<uint32_t>(std::max<int64_t>(1, iv));
                 else if (kv.first == "dspark_num_layers") out->cfg_.num_layers = static_cast<uint32_t>(std::max<int64_t>(0, iv));
                 else if (kv.first == "dspark_num_experts" || kv.first == "dspark_n_routed_experts") {
@@ -978,7 +980,9 @@ ExternalDrafterSummary DSparkXs2Loader::summary() const {
     s.n_embd = cfg_.n_embd;
     s.n_ff = cfg_.n_ff;
     s.n_heads = cfg_.n_heads;
-    s.max_draft_tokens = cfg_.block_size > 1 ? cfg_.block_size - 1 : cfg_.block_size;
+    s.max_draft_tokens = (cfg_.num_layers > 0u)
+                             ? cfg_.block_size
+                             : (cfg_.block_size > 1u ? cfg_.block_size - 1u : cfg_.block_size);
     s.n_tensors = static_cast<uint32_t>(tensors_.size());
     s.weight_bytes = total_tensor_bytes_;
     s.target_layers = cfg_.target_layer_ids;

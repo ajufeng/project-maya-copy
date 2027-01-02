@@ -41,7 +41,12 @@ size_t q4s_pf_slab_budget_for_impl(uint64_t vram, bool integrated, size_t l2_byt
         return std::min<size_t>((size_t) 128u << 20, l2_bytes * 4u);
     }
     if (vram >= (uint64_t) 10u << 30) {
-        // Discrete 12 GB+ Xe2 cards: keep F16 weight slabs L2-friendly while saving ~40 MiB VRAM scratch.
+        // Discrete 12 GB+ Xe2 cards: when L2 size is known (e.g. Arc B580 18 MiB L2), size F16 MoE slabs to
+        // stay L2-resident (16 MiB on B580) between prep and DPAS while saving ~32 MiB of WDDM VRAM scratch.
+        if (l2_bytes > 0u) {
+            const size_t l2_fit = l2_bytes & ~(((size_t) 4u << 20) - 1u);
+            return std::min<size_t>((size_t) 48u << 20, std::max<size_t>((size_t) 16u << 20, l2_fit));
+        }
         return (size_t) 48u << 20;
     }
     if (vram >= (uint64_t) 7u << 30) {
@@ -255,7 +260,7 @@ template <int NT, uint32_t TYPE> class q4s_k_xmx_pf;
 template <bool FP22> class q4s_k_xmx_hgemm;
 class q4s_k_xmx_head_hgemm;
 class q4s_k_xmx_hcmix4;
-class q4s_k_xmx_pf_hgemm;
+template <bool SWIGLU_INPLACE> class q4s_k_xmx_pf_hgemm;
 template <bool Q_SPLIT> class q4s_k_xmx_attn_pf;
 class q4s_k_xmx_glm53_mla_attn;
 #    endif
@@ -408,6 +413,7 @@ template <bool Q_SPLIT> constexpr size_t q4s_attn_pf_lds() {
 }
 
 template <int NT, uint32_t TYPE> void q4s_xmx_gemm_legacy(sycl::queue & q, const q4a_mm & a) {
+    q4s_check_kernel_once<q4s_k_xmx_gemm<NT, TYPE>>(q, NT, "q4s_xmx_gemm");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc  lds(q4s_lds_size(q4s_xmx_lds), h);
         const size_t gx = (size_t) ((a.w.n_out + 63) / 64);
@@ -419,6 +425,7 @@ template <int NT, uint32_t TYPE> void q4s_xmx_gemm_legacy(sycl::queue & q, const
 }
 
 template <int NT, uint32_t TYPE> void q4s_xmx_pf_legacy(sycl::queue & q, const q4a_mm & a) {
+    q4s_check_kernel_once<q4s_k_xmx_pf<NT, TYPE>>(q, NT, "q4s_xmx_pf");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc  lds(q4s_lds_size(q4s_xmx_lds), h);
         const size_t gx = (size_t) ((a.w.n_out + 63) / 64);
@@ -430,6 +437,7 @@ template <int NT, uint32_t TYPE> void q4s_xmx_pf_legacy(sycl::queue & q, const q
 }
 
 template <bool FP22> void launch_hgemm(sycl::queue & q, const q4s_xmx::tc_gemm_args & a) {
+    q4s_check_kernel_once<q4s_k_xmx_hgemm<FP22>>(q, Q4_TC_NT, FP22 ? "q4s_xmx_hgemm<FP22>" : "q4s_xmx_hgemm<F16>");
     constexpr size_t lds_bytes = FP22 ? q4s_hgemm_lds_fp22 : q4s_hgemm_lds_f16;
     constexpr int    bn        = FP22 ? Q4_SYCL_TC_FP22_BN : Q4_SYCL_TC_BN;
     const size_t     gx        = (size_t) ((a.n_rows + Q4_SYCL_TC_BM - 1) / Q4_SYCL_TC_BM);
@@ -444,6 +452,7 @@ template <bool FP22> void launch_hgemm(sycl::queue & q, const q4s_xmx::tc_gemm_a
 }
 
 void launch_head_hgemm(sycl::queue & q, const q4s_xmx::head_hgemm_args & a) {
+    q4s_check_kernel_once<q4s_k_xmx_head_hgemm>(q, Q4_TC_NT, "q4s_xmx_head_hgemm");
     const size_t gx = (size_t) ((a.n_out + Q4_SYCL_TC_BM - 1) / Q4_SYCL_TC_BM);
     const size_t gy = (size_t) ((a.T + Q4_SYCL_TC_BN - 1) / Q4_SYCL_TC_BN);
     q.submit([&](sycl::handler & h) {
@@ -456,6 +465,7 @@ void launch_head_hgemm(sycl::queue & q, const q4s_xmx::head_hgemm_args & a) {
 }
 
 void launch_hcmix4(sycl::queue & q, const q4s_xmx::tc_hcmix_args & a) {
+    q4s_check_kernel_once<q4s_k_xmx_hcmix4>(q, Q4_TC_NT, "q4s_xmx_hcmix4");
     const size_t gx = (size_t) ((a.n_embd + 31) / 32);
     const size_t gy = (size_t) ((a.T + 127) / 128);
     q.submit([&](sycl::handler & h) {
@@ -467,18 +477,31 @@ void launch_hcmix4(sycl::queue & q, const q4s_xmx::tc_hcmix_args & a) {
     });
 }
 
-void launch_pf_hgemm(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t gy) {
+template <bool SWIGLU_INPLACE>
+void launch_pf_hgemm_t(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t gy) {
+    q4s_check_kernel_once<q4s_k_xmx_pf_hgemm<SWIGLU_INPLACE>>(
+        q, q4s_pf_hgemm_nt, SWIGLU_INPLACE ? "q4s_xmx_pf_hgemm<SWIGLU>" : "q4s_xmx_pf_hgemm");
     const size_t gx = (size_t) ((a.mm.w.n_out + Q4_SYCL_PF_BM - 1) / Q4_SYCL_PF_BM);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4s_pf_hgemm_lds), h);
-        h.parallel_for<q4s_k_xmx_pf_hgemm>(q4s_range(gx, (size_t) gy, 1, q4s_pf_hgemm_nt),
-                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_pf_hgemm_nt) {
-                                               q4s_xmx::xmx_pf_hgemm_body(q4_item(ndi), q4s_lds_ptr(lds), a);
-                                           });
+        h.parallel_for<q4s_k_xmx_pf_hgemm<SWIGLU_INPLACE>>(
+            q4s_range(gx, (size_t) gy, 1, q4s_pf_hgemm_nt), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_pf_hgemm_nt) {
+                q4s_xmx::xmx_pf_hgemm_body<SWIGLU_INPLACE>(q4_item(ndi), q4s_lds_ptr(lds), a);
+            });
     });
 }
 
+void launch_pf_hgemm(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t gy) {
+    if (a.swiglu_inplace != 0) {
+        launch_pf_hgemm_t<true>(q, a, gy);
+    } else {
+        launch_pf_hgemm_t<false>(q, a, gy);
+    }
+}
+
 template <bool Q_SPLIT> void launch_attn_pf(sycl::queue & q, const q4a_attn & a) {
+    q4s_check_kernel_once<q4s_k_xmx_attn_pf<Q_SPLIT>>(q, Q4_SYCL_APF_NT,
+                                                      Q_SPLIT ? "q4s_xmx_attn_pf<FP22>" : "q4s_xmx_attn_pf<F16>");
     const size_t n_qblk = (size_t) ((a.seq.T_cap + Q4_SYCL_APF_BQ - 1) / Q4_SYCL_APF_BQ);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4s_attn_pf_lds<Q_SPLIT>()), h);
@@ -639,7 +662,7 @@ size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm & a, int32_t n_exp_hint) { return q4
 
 void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool reuse_x,
                    int32_t n_exp_hint, size_t l2_bytes, int32_t x_div, bool reuse_slab, int32_t * live_slabs_io,
-                   bool recording) {
+                   bool recording, bool swiglu_inplace) {
     q4a_check_pf_gemm(a, "gemm_pf_tc");
     if (a.w.n_out == 0 || a.T <= 0 || a.n_tiles <= 0) {
         return;
@@ -656,6 +679,9 @@ void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scr
     const size_t  csb     = q4s_align256((size_t) t_pad * sizeof(float));
     const size_t  min_b   = q4s_pf_bytes_for(a, 1, n_exp_hint);
     if (scratch == nullptr || scratch_bytes < min_b || (xe2 && !q4s_slm_fits(q, q4s_pf_hgemm_lds))) {
+        if (swiglu_inplace) {
+            throw q4::error("q4s_xmx_pf_tc: swiglu_inplace requires sufficient scratch and SLM");
+        }
         if (xe2 && x_div <= 1 && q4s_slm_fits(q, q4s_xmx_lds)) {
             q4s_xmx_pf_gemm(q, a);
         } else {
@@ -726,9 +752,9 @@ void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scr
         pr.slab_t1     = slab_t1;
         q4s_prep_pf_slab_prep(q, pr);
 
-        // Never issue a host-blocking readback while recording a command graph; keep the bounded device grid
-        // (empty slabs exit immediately inside prep_pf_w_slab and pf_hgemm).
-        if (!recording && n_slabs > 4 && a.T >= 16) {
+        // Never issue a host-blocking readback while recording a command graph, or on dense chunks where
+        // slots >= 8 * exp_cap (nearly all experts active; empty slabs exit immediately in device kernels).
+        if (!recording && n_slabs > 4 && a.T >= 16 && a.T < exp_cap * 8) {
             int32_t n_u = exp_cap;
             q.memcpy(&n_u, slab_t1 + n_slabs, sizeof(int32_t)).wait_and_throw();
             if (n_u <= 0) {
@@ -769,10 +795,11 @@ void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scr
         ha.tile_eloc = tile_eloc;
         ha.slab_t0   = slab_t0;
         ha.slab_t1   = slab_t1;
-        ha.slab_idx  = s;
-        ha.nr_pad    = nr_pad;
-        ha.ldk       = ldk;
-        ha.is_f8     = is_f8;
+        ha.slab_idx       = s;
+        ha.nr_pad         = nr_pad;
+        ha.ldk            = ldk;
+        ha.is_f8          = is_f8;
+        ha.swiglu_inplace = swiglu_inplace ? 1 : 0;
         if (xe2) {
 #    if defined(Q4_SYCL_XMX)
             launch_pf_hgemm(q, ha, max_tiles_slab);
@@ -981,7 +1008,8 @@ bool q4s_xmx_moe_grouped_can_run(sycl::queue & q, const q4_wdesc & w, int32_t n_
 bool q4s_xmx_moe_grouped_proj(sycl::queue & q, const q4_wdesc & w, int32_t n_expert, int32_t T, int32_t top_k,
                               const int32_t * sel_idx, const float * x, int32_t ldx, bool x_per_slot, float * y,
                               int32_t ldy, void * scratch, size_t scratch_bytes, size_t l2_bytes, bool reuse_dispatch,
-                              bool reuse_x, q4s_xmx_moe_prep * prep, uint64_t scratch_gen, bool recording) {
+                              bool reuse_x, q4s_xmx_moe_prep * prep, uint64_t scratch_gen, bool recording,
+                              bool swiglu_inplace) {
     if (!q4s_xmx_moe_grouped_can_run(q, w, n_expert, T, top_k, sel_idx, x, ldx, x_per_slot, y, ldy, scratch,
                                      scratch_bytes)) {
         return false;
@@ -1092,7 +1120,7 @@ bool q4s_xmx_moe_grouped_proj(sycl::queue & q, const q4_wdesc & w, int32_t n_exp
 
     int32_t live_slabs_io = do_reuse_slab ? prep->live_slabs : -1;
     q4s_xmx_pf_tc(q, gm, pf_buf, pf_cap, do_reuse_x, n_expert, l2_bytes, x_per_slot ? 1 : top_k, do_reuse_slab,
-                  &live_slabs_io, recording);
+                  &live_slabs_io, recording, swiglu_inplace);
     if (prep != nullptr) {
         prep->queue_id    = &q;
         prep->device_hash = dev_hash;
@@ -1274,6 +1302,7 @@ bool q4s_xmx_glm53_mla_attn_supported(sycl::queue & q, const q4a_glm53 & a) {
 
 void q4s_xmx_glm53_mla_attn(sycl::queue & q, const q4a_glm53 & a) {
 #    if defined(Q4_SYCL_XMX)
+    q4s_check_kernel_once<q4s_k_xmx_glm53_mla_attn>(q, 256u, "q4s_xmx_glm53_mla_attn<256>");
     const size_t gx  = (size_t) ((a.H + 15) / 16);
     const size_t lds = q4s_xmx::q4s_glm53_mla_xmx_lds();
     q.submit([&](sycl::handler & h) {
@@ -1349,7 +1378,8 @@ void q4s_xmx_check(sycl::queue & q) {
         q4s_check_kernel<q4s_k_xmx_hgemm<true>>(q, Q4_TC_NT, "q4s_xmx_hgemm<FP22>");
         q4s_check_kernel<q4s_k_xmx_head_hgemm>(q, Q4_TC_NT, "q4s_xmx_head_hgemm");
         q4s_check_kernel<q4s_k_xmx_hcmix4>(q, Q4_TC_NT, "q4s_xmx_hcmix4");
-        q4s_check_kernel<q4s_k_xmx_pf_hgemm>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm");
+        q4s_check_kernel<q4s_k_xmx_pf_hgemm<false>>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm");
+        q4s_check_kernel<q4s_k_xmx_pf_hgemm<true>>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm<SWIGLU>");
         q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
         q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
         q4s_check_kernel<q4s_k_xmx_glm53_mla_attn>(q, 256u, "q4s_xmx_glm53_mla_attn<256>");
@@ -1758,7 +1788,7 @@ void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool
 size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t, size_t, const sycl::queue *) { return 0; }
 size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm &, int32_t) { return 0; }
 void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, int32_t, size_t, int32_t, bool, int32_t *,
-                     bool) {
+                     bool, bool) {
     throw q4::error("q4s_xmx_pf_tc: not built for this sub-group size");
 }
 size_t q4s_xmx_head_mm_tc_bytes(const q4_wdesc &, int32_t, int32_t) { return 0; }
@@ -1773,7 +1803,7 @@ bool   q4s_xmx_moe_grouped_can_run(sycl::queue &, const q4_wdesc &, int32_t, int
 }
 bool q4s_xmx_moe_grouped_proj(sycl::queue &, const q4_wdesc &, int32_t, int32_t, int32_t, const int32_t *,
                               const float *, int32_t, bool, float *, int32_t, void *, size_t, size_t, bool, bool,
-                              q4s_xmx_moe_prep *, uint64_t, bool) {
+                              q4s_xmx_moe_prep *, uint64_t, bool, bool) {
     return false;
 }
 size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &, size_t) { return 0; }

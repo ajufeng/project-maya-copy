@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_head.cpp - the SYCL launchers of the output head's hand-off and the MTP block (gpu/q4k_head.h,
@@ -56,6 +58,7 @@ constexpr int q4s_am_nb = 64;
 constexpr int q4s_am_nt = 256;
 
 template <int NT, uint32_t TYPE> void q4s_embed_t(sycl::queue & q, const q4a_head & a) {
+    q4s_check_kernel_once<q4s_k_embed<NT, TYPE>>(q, NT, "q4k_embed");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_embed<NT, TYPE>>(q4s_range((size_t) (a.seq.T_cap > 0 ? a.seq.T_cap : 1), 1, 1, NT),
@@ -66,6 +69,7 @@ template <int NT, uint32_t TYPE> void q4s_embed_t(sycl::queue & q, const q4a_hea
 }
 
 template <int NT> void q4s_mtp_in_t(sycl::queue & q, const q4a_head & a) {
+    q4s_check_kernel_once<q4s_k_mtp_in<NT>>(q, NT, "q4k_mtp_in");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size((size_t) Q4_RED_FLOATS(NT) * sizeof(float)), h);
         h.parallel_for<q4s_k_mtp_in<NT>>(
@@ -77,6 +81,7 @@ template <int NT> void q4s_mtp_in_t(sycl::queue & q, const q4a_head & a) {
 }
 
 template <int NT> void q4s_draft_pick_t(sycl::queue & q, const q4a_head & a) {
+    q4s_check_kernel_once<q4s_k_draft_pick<NT>>(q, NT, "q4k_draft_pick");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4k_draft_pick_lds_bytes(NT)), h);
         h.parallel_for<q4s_k_draft_pick<NT>>(q4s_range(1, 1, 1, NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
@@ -86,6 +91,7 @@ template <int NT> void q4s_draft_pick_t(sycl::queue & q, const q4a_head & a) {
 }
 
 template <int NT> void q4s_draft_pick_p1_t(sycl::queue & q, const q4a_head & a) {
+    q4s_check_kernel_once<q4s_k_draft_pick_p1<NT>>(q, NT, "q4k_draft_pick_p1");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4k_draft_pick_p1_lds_bytes(NT)), h);
         h.parallel_for<q4s_k_draft_pick_p1<NT>>(q4s_range((size_t) q4s_draft_pick_p1_nb, 1, 1, NT),
@@ -96,6 +102,7 @@ template <int NT> void q4s_draft_pick_p1_t(sycl::queue & q, const q4a_head & a) 
 }
 
 template <int NT, int NB> void q4s_draft_pick_p2_t(sycl::queue & q, const q4a_head & a) {
+    q4s_check_kernel_once<q4s_k_draft_pick_p2<NT, NB>>(q, NT, "q4k_draft_pick_p2");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4k_draft_pick_p2_lds_bytes(NT)), h);
         h.parallel_for<q4s_k_draft_pick_p2<NT, NB>>(q4s_range(1, 1, 1, NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
@@ -151,6 +158,8 @@ void q4s_row_top(sycl::queue & q, const float * logits, int32_t n_rows, int32_t 
     }
     auto * sc  = static_cast<q4a_top *>(scratch);
     auto * out = static_cast<q4a_top *>(out_dev);
+    q4s_check_kernel_once<q4s_k_row_top_p1<q4s_row_top_p1_nt>>(q, q4s_row_top_p1_nt, "q4k_row_top_p1");
+    q4s_check_kernel_once<q4s_k_row_top_p2<q4s_row_top_p2_nt, Q4A_ROW_NB>>(q, q4s_row_top_p2_nt, "q4k_row_top_p2");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4k_row_top_p1_lds_bytes(q4s_row_top_p1_nt)), h);
         h.parallel_for<q4s_k_row_top_p1<q4s_row_top_p1_nt>>(
@@ -176,6 +185,8 @@ void q4s_argmax_rows(sycl::queue & q, const float * logits, int32_t n_rows, int3
         return;
     }
     auto * sc = static_cast<q4s_am_slot *>(scratch);
+    q4s_check_kernel_once<q4s_k_argmax_p1>(q, q4s_am_nt, "q4s_argmax_p1");
+    q4s_check_kernel_once<q4s_k_argmax_p2>(q, q4s_am_nb, "q4s_argmax_p2");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size((size_t) q4s_am_nt * (sizeof(float) + sizeof(int32_t) + sizeof(uint32_t))), h);
         h.parallel_for<q4s_k_argmax_p1>(

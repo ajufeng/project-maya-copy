@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_k2_xmx.cpp - Intel Xe2+ FP16 XMX shared (non-FITQ) prompt kernels behind MAYA_Q4_GPU_KERNELS2.
@@ -1628,6 +1629,7 @@ void q4s_k2_gdn_wy(sycl::queue & q, const q4a_gdn & a, void * scratch, size_t sc
     for (int c0 = 0; c0 < nch_tot; c0 += max_ch) {
         const int nch_run = std::min(max_ch, nch_tot - c0);
         if (use_pair) {
+            q4s_check_kernel_once<q4s_k2_k_gdn_wy_mat_p<2>>(q, q4s_k2_gdn_nt, "q4s_k2_gdn_wy_mat<2>");
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_mat_lds()), h);
                 h.parallel_for<q4s_k2_k_gdn_wy_mat_p<2>>(
@@ -1637,6 +1639,7 @@ void q4s_k2_gdn_wy(sycl::queue & q, const q4a_gdn & a, void * scratch, size_t sc
                     }));
             });
         } else {
+            q4s_check_kernel_once<q4s_k2_k_gdn_wy_mat_p<1>>(q, q4s_k2_gdn_nt, "q4s_k2_gdn_wy_mat<1>");
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_mat_lds()), h);
                 h.parallel_for<q4s_k2_k_gdn_wy_mat_p<1>>(
@@ -1647,6 +1650,7 @@ void q4s_k2_gdn_wy(sycl::queue & q, const q4a_gdn & a, void * scratch, size_t sc
             });
         }
         if (use_s16) {
+            q4s_check_kernel_once<q4s_k2_k_gdn_wy_state<16>>(q, 128, "q4s_k2_gdn_wy_state<16>");
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_state_lds<16>()), h);
                 h.parallel_for<q4s_k2_k_gdn_wy_state<16>>(
@@ -1656,6 +1660,7 @@ void q4s_k2_gdn_wy(sycl::queue & q, const q4a_gdn & a, void * scratch, size_t sc
                     }));
             });
         } else {
+            q4s_check_kernel_once<q4s_k2_k_gdn_wy_state<32>>(q, q4s_k2_gdn_nt, "q4s_k2_gdn_wy_state<32>");
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_state_lds<32>()), h);
                 h.parallel_for<q4s_k2_k_gdn_wy_state<32>>(
@@ -1683,6 +1688,7 @@ bool q4s_k2_attn_pf_supported(sycl::queue & q, const q4a_attn & a, const q4_gpu_
 
 void q4s_k2_attn_pf(sycl::queue & q, const q4a_attn & a) {
     (void) q4k_attn_args_check(a, q4a_attn_ta);
+    q4s_check_kernel_once<q4s_k2_k_attn_pf>(q, q4s_k2_apf_nt, "q4s_k2_attn_pf");
     const size_t gx = (size_t) ((a.seq.T_cap + q4s_k2_apf_bq - 1) / q4s_k2_apf_bq);
     const size_t gy = (size_t) a.kv.nkv;
     q.submit([&](sycl::handler & h) {

@@ -325,6 +325,34 @@ inline void nvfp4_2row_dot_sg16(const sycl::sub_group & sg, int l16, const uint8
     }
 }
 
+inline void iq4_nl_unpack4(const sycl::sub_group & sg, int l16, int b, const uint32_t * p, float & d, uint32_t & q4) {
+    // 4 consecutive IQ4_NL blocks = 4 * 18 = 72 bytes = 18 dwords; 4 lanes per block (b = l16 >> 2, k = l16 & 3).
+    const uint32_t w0 = p[l16];
+    uint32_t       w1 = sycl::shift_group_left(sg, w0, 1);
+    if (l16 == 15) {
+        w1 = p[16];
+    }
+    uint32_t w2 = sycl::shift_group_left(sg, w0, 2);
+    if (l16 == 14) {
+        w2 = p[16];
+    } else if (l16 == 15) {
+        w2 = p[17];
+    }
+    const uint32_t d_lane = (b == 0) ? 0u : ((b == 1) ? 4u : ((b == 2) ? 9u : 13u));
+    const uint32_t dw     = sycl::select_from_group(sg, w0, d_lane);
+    const uint32_t dh     = (b & 1) ? (dw >> 16) : (dw & 0xffffu);
+    d                     = q4_f16_to_f32((uint16_t) dh);
+    if (b == 0) {
+        q4 = (w0 >> 16) | (w1 << 16);
+    } else if (b == 1) {
+        q4 = w1;
+    } else if (b == 2) {
+        q4 = (w1 >> 16) | (w2 << 16);
+    } else {
+        q4 = w2;
+    }
+}
+
 inline void q8_0_unpack4(const sycl::sub_group & sg, int l16, int b, int d_src, uint32_t sh,
                          const sycl::uint2 * p, float & d, uint32_t & qlo, uint32_t & qhi) {
     (void) sh;

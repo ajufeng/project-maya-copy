@@ -247,6 +247,12 @@ private:
     void release_fp64_pinned_pool() noexcept;
     bool ensure_f16_zc_pool(size_t n_floats);
     void release_f16_zc_pool() noexcept;
+    bool ensure_f16_p2p_pool(size_t n_floats);
+    void release_f16_p2p_pool() noexcept;
+    bool try_all_reduce_f16_p2p_cuda(const std::vector<const float *> &rank_in,
+                                     const std::vector<float *> &rank_out,
+                                     uint64_t n_floats,
+                                     const std::vector<const float *> &rank_residual);
     void reduce_fp64_parallel(const float *const *in_ptrs, size_t n_active, float *out,
                               size_t n_floats, ExpertWorkerPool *pool);
 
@@ -304,6 +310,12 @@ private:
     uint16_t                          *f16_zc_out_           = nullptr;
     size_t                             f16_zc_cap_floats_    = 0u;
     bool                               f16_zc_disabled_      = false;
+    std::vector<uint16_t *>            f16_p2p_self_;
+    std::vector<uint16_t *>            f16_p2p_peer_;
+    std::vector<int>                   f16_p2p_ev_reduce_;
+    std::vector<int>                   f16_p2p_ev_xfer_;
+    size_t                             f16_p2p_cap_floats_   = 0u;
+    bool                               f16_p2p_disabled_     = false;
     std::unique_ptr<TpWorkerPool>      fp64_reduce_pool_;
     struct alignas(64) RankAcctDelta {
         uint64_t eager_submissions   = 0;

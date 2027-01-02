@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_k2_dec.cpp - SYCL rebuilt shared (non-FITQ) decode kernels behind MAYA_Q4_GPU_KERNELS2.
@@ -208,6 +209,7 @@ inline void q4s_k2_hc_up_mix_bf16_body(const q4_item & it, const q4a_hc_mix & a)
 
 template <int TC>
 void launch_k2_hc_up_mix_bf16(sycl::queue & q, const q4a_hc_mix & a) {
+    q4s_check_kernel_once<q4s_k2_k_hc_up_mix_bf16<TC>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_bf16");
     constexpr int RPB = q4s_k2_hc_nt / Q4_SYCL_SG;
     const size_t  gx  = (size_t) ((a.n_embd + RPB - 1) / RPB);
     q.submit([&](sycl::handler & h) {
@@ -285,6 +287,7 @@ inline void q4s_k2_hc_up_mix_i8g128_body(const q4_item & it, const q4a_hc_mix & 
 
 template <int TC>
 void launch_k2_hc_up_mix_i8g128(sycl::queue & q, const q4a_hc_mix & a) {
+    q4s_check_kernel_once<q4s_k2_k_hc_up_mix_i8g128<TC>>(q, q4s_k2_hc_nt, "q4s_k2_hc_up_mix_i8g128");
     constexpr int RPB = q4s_k2_hc_nt / Q4_SYCL_SG;
     const size_t  gx  = (size_t) ((a.n_embd + RPB - 1) / RPB);
     q.submit([&](sycl::handler & h) {
@@ -472,6 +475,7 @@ void launch_k2_dec_bf16_t(sycl::queue & q, const q4a_mm & a) {
     const int32_t     ldx   = a.ldx;
     const int32_t     T     = a.T;
     const int32_t     n_in  = a.w.n_in;
+    q4s_check_kernel_once<q4s_k2_k_dec_bf16<LPR, RPB, TC>>(q, NT, "q4s_k2_dec_bf16");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k2_k_dec_bf16<LPR, RPB, TC>>(
@@ -503,6 +507,7 @@ void launch_k2_dec_bf16_multi_t(sycl::queue & q, const q4s_k2_dec_multi & m, siz
     constexpr int NT  = LPR * RPB;
     constexpr int SGR = LPR / Q4_SYCL_SG;
     const size_t  lds = (SGR > 1) ? ((size_t) RPB * (size_t) TC * (size_t) SGR * sizeof(float)) : 0u;
+    q4s_check_kernel_once<q4s_k2_k_dec_bf16_multi<LPR, RPB, TC>>(q, NT, "q4s_k2_dec_bf16_multi");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k2_k_dec_bf16_multi<LPR, RPB, TC>>(
@@ -556,6 +561,7 @@ void launch_k2_dec_bf16_swiglu_t(sycl::queue & q, const q4a_mm & down, const flo
     const q4s_k2_proj pr   = q4s_k2_make_proj(down);
     const int32_t     T    = down.T;
     const int32_t     n_in = down.w.n_in;
+    q4s_check_kernel_once<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, TC>>(q, NT, "q4s_k2_dec_bf16_swiglu");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(0u), h);
         h.parallel_for<q4s_k2_k_dec_bf16_swiglu<LPR, RPB, TC>>(
@@ -683,6 +689,7 @@ void launch_k2_dec_i8g128_t(sycl::queue & q, const q4a_mm & a) {
     const int32_t     ldx   = a.ldx;
     const int32_t     T     = a.T;
     const int32_t     n_in  = a.w.n_in;
+    q4s_check_kernel_once<q4s_k2_k_dec_i8g128<LPR, RPB, TC>>(q, NT, "q4s_k2_dec_i8g128");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k2_k_dec_i8g128<LPR, RPB, TC>>(
@@ -698,6 +705,7 @@ void launch_k2_dec_i8g128_multi_t(sycl::queue & q, const q4s_k2_dec_multi & m, s
     constexpr int NT  = LPR * RPB;
     constexpr int SGR = LPR / Q4_SYCL_SG;
     const size_t  lds = (SGR > 1) ? ((size_t) RPB * (size_t) TC * (size_t) SGR * sizeof(float)) : 0u;
+    q4s_check_kernel_once<q4s_k2_k_dec_i8g128_multi<LPR, RPB, TC>>(q, NT, "q4s_k2_dec_i8g128_multi");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k2_k_dec_i8g128_multi<LPR, RPB, TC>>(
@@ -731,6 +739,7 @@ void launch_k2_dec_i8g128_swiglu_t(sycl::queue & q, const q4a_mm & down, const f
     const q4s_k2_proj pr   = q4s_k2_make_proj(down);
     const int32_t     T    = down.T;
     const int32_t     n_in = down.w.n_in;
+    q4s_check_kernel_once<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, TC>>(q, NT, "q4s_k2_dec_i8g128_swiglu");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(0u), h);
         h.parallel_for<q4s_k2_k_dec_i8g128_swiglu<LPR, RPB, TC>>(
@@ -875,6 +884,7 @@ void launch_k2_shexp_t(sycl::queue & q, const q4a_mm & gate, const q4a_mm & up, 
     constexpr int SGR = LPR / Q4_SYCL_SG;
     const size_t  gx  = (size_t) ((gate.w.n_out + RPB - 1) / RPB);
     const size_t  lds = (SGR > 1) ? ((size_t) RPB * (size_t) TC * 2u * (size_t) SGR * sizeof(float)) : 0u;
+    q4s_check_kernel_once<q4s_k2_k_shexp_gu_swiglu_bf16<LPR, RPB, TC>>(q, NT, "q4s_k2_shexp_gu_swiglu_bf16");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k2_k_shexp_gu_swiglu_bf16<LPR, RPB, TC>>(
@@ -1358,6 +1368,7 @@ bool q4s_k2_router_supported(const q4a_router & a) {
 
 void q4s_k2_router(sycl::queue & q, const q4a_router & a) {
     q4a_check_router(a);
+    q4s_check_kernel_once<q4s_k2_k_router>(q, q4s_k2_router_nt, "q4s_k2_router");
     q.submit([&](sycl::handler & h) {
         h.parallel_for<q4s_k2_k_router>(q4s_range(1, 1, 1, q4s_k2_router_nt),
                                         [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_k2_router_nt) {

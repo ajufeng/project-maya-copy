@@ -180,6 +180,17 @@ struct q4a_tp_rs_scatter_bf16 {
     int32_t       my_rank                   = 0;
 };
 
+// Phase 2 of vectorized P2P-push Reduce-Scatter + AllGather (BF16 wire):
+// Each rank reduces its owned chunk from local VRAM in exact fixed 0..n_ranks-1 order and
+// writes the BF16-rounded sum into local dst_bf16 for BF16 posted-write DMA all-gather (50% less PCIe traffic).
+struct q4a_tp_rs_reduce_bf16 {
+    const uint16_t * local_recv   = nullptr;  // [n_ranks][chunk_stride] BF16 in local VRAM
+    uint16_t *       dst_bf16     = nullptr;  // local BF16 output slice [chunk_len]
+    uint32_t         chunk_len    = 0;
+    uint32_t         chunk_stride = 0;
+    int32_t          n_ranks      = 0;
+};
+
 // Phase 2 of vectorized P2P-push Reduce-Scatter + AllGather:
 // Each rank reduces its owned chunk from local VRAM in exact fixed 0..n_ranks-1 order and
 // broadcasts the FP32 result to all peers' output slices via rotated 16-byte posted P2P writes.
@@ -1434,6 +1445,72 @@ Q4_DEV void q4k_tp_rs_scatter_bf16(const q4_item & it, unsigned char * /*lds*/, 
         for (uint32_t k = 0; k < 8u; ++k) {
             if (i0 + k < c_len) {
                 dst_c[i0 + k] = q4_f32_to_bf16(src_c[i0 + k]);
+            }
+        }
+    }
+}
+
+// Phase 2 of BF16-wire P2P-push Reduce-Scatter + AllGather: grid = (chunk_v8_blocks, 1, 1).
+// Reduces all n_ranks local BF16 slices in exact fixed 0..n_ranks-1 order into a local BF16 slice
+// for 2B/elem posted-write DMA all-gather (bit-identical across all ranks, 50% less Phase-2 PCIe traffic).
+template <int NT>
+Q4_DEV void q4k_tp_rs_reduce_bf16(const q4_item & it, unsigned char * /*lds*/, const q4a_tp_rs_reduce_bf16 a) {
+    const uint32_t c_len = a.chunk_len;
+    if (c_len == 0u || a.dst_bf16 == nullptr) return;
+    const uint32_t v_idx = (uint32_t) it.bx() * (uint32_t) NT + (uint32_t) it.tid();
+
+#if (defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)) || (defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__))
+    const uint32_t n_v8  = c_len >> 3;
+    if ((((uintptr_t) a.local_recv & 15u) == 0u) && (((uintptr_t) a.dst_bf16 & 15u) == 0u) &&
+        ((a.chunk_stride & 7u) == 0u)) {
+        if (v_idx < n_v8) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            const uint32_t stride_v8 = a.chunk_stride >> 3;
+            const uint4 * const base_v = reinterpret_cast<const uint4 *>(a.local_recv);
+            for (int32_t r = 0; r < a.n_ranks; ++r) {
+                const uint4 pkt = base_v[(size_t) r * (size_t) stride_v8 + v_idx];
+                s0 = s0 + q4_bf16_to_f32((uint16_t) (pkt.x & 0xffffu));
+                s1 = s1 + q4_bf16_to_f32((uint16_t) (pkt.x >> 16));
+                s2 = s2 + q4_bf16_to_f32((uint16_t) (pkt.y & 0xffffu));
+                s3 = s3 + q4_bf16_to_f32((uint16_t) (pkt.y >> 16));
+                s4 = s4 + q4_bf16_to_f32((uint16_t) (pkt.z & 0xffffu));
+                s5 = s5 + q4_bf16_to_f32((uint16_t) (pkt.z >> 16));
+                s6 = s6 + q4_bf16_to_f32((uint16_t) (pkt.w & 0xffffu));
+                s7 = s7 + q4_bf16_to_f32((uint16_t) (pkt.w >> 16));
+            }
+            uint4 out_pkt;
+            out_pkt.x = q4k_tp_pack2_bf16(s0, s1);
+            out_pkt.y = q4k_tp_pack2_bf16(s2, s3);
+            out_pkt.z = q4k_tp_pack2_bf16(s4, s5);
+            out_pkt.w = q4k_tp_pack2_bf16(s6, s7);
+            reinterpret_cast<uint4 *>(a.dst_bf16)[v_idx] = out_pkt;
+        }
+        const uint32_t tail0 = n_v8 << 3;
+        if (it.bx() == 0 && tail0 < c_len) {
+            const uint32_t i = tail0 + (uint32_t) it.tid();
+            if (i < c_len) {
+                float acc = 0.0f;
+                for (int32_t r = 0; r < a.n_ranks; ++r) {
+                    acc = acc + q4_bf16_to_f32(a.local_recv[(size_t) r * (size_t) a.chunk_stride + i]);
+                }
+                a.dst_bf16[i] = q4_f32_to_bf16(acc);
+            }
+        }
+        return;
+    }
+#endif
+    const uint32_t i0 = v_idx << 3;
+    if (i0 < c_len) {
+        Q4_UNROLL
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint32_t i = i0 + j;
+            if (i < c_len) {
+                float acc = 0.0f;
+                for (int32_t r = 0; r < a.n_ranks; ++r) {
+                    acc = acc + q4_bf16_to_f32(a.local_recv[(size_t) r * (size_t) a.chunk_stride + i]);
+                }
+                a.dst_bf16[i] = q4_f32_to_bf16(acc);
             }
         }
     }

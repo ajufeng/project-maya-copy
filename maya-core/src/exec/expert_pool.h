@@ -638,6 +638,10 @@ public:
     // Configure hysteresis parameters on the underlying placement policy.
     void set_hysteresis(uint64_t cooldown_steps, uint64_t cool_interval = 0);
 
+    // Prioritize a group (e.g. frequently executed MTP draft layer) for permanent VRAM placement
+    // ahead of normal trunk groups during finalize().
+    void set_group_priority_vram(uint32_t group, bool pin);
+
     // Finalize memory placement across VRAM, pinned/mapped RAM, and Disk fallback.
     // vram_budget_override == 0 computes budget automatically from device info, external reserve, and env knobs.
     // reserve_bytes: extra VRAM headroom to keep free for dense weights / KV / scratch.
@@ -705,6 +709,9 @@ public:
     uint64_t dma_stage_hit_count() const;
     uint64_t dma_stage_miss_count() const;
     uint64_t dma_stage_bank_bytes() const;
+    bool     is_dma_stage_cached(uint32_t group, uint32_t expert) const noexcept;
+    void     query_dma_stage_cached_mask(uint32_t group, const uint32_t *experts, size_t n,
+                                         uint8_t *out_mask) const noexcept;
     size_t   tracked_chunk_slots() const;
     size_t   quarantined_retained_count() const;
     uint64_t pinned_ram_bytes_allocated() const;
@@ -764,7 +771,8 @@ public:
         const uint8_t *cpu_only_mask,
         const std::function<void(const int32_t *d_sel_use, const std::vector<q4_wdesc> &wdescs, bool accumulate)> &run_batch,
         bool *used_multi_bank_out = nullptr, bool allow_rebalance = true,
-        const int32_t *h_sel_pre = nullptr);
+        const int32_t *h_sel_pre = nullptr, double min_heat_margin = 2.0,
+        uint32_t max_swaps_decode = 2u);
 
     // Calibrate per-expert CPU SIMD vs PCIe H2D vs GPU compute costs once during startup.
     void calibrate_pcie_split(q4_dev_ops &ops, const q4_launch &launch, CpuRamExpertLane &cpu_lane);
@@ -1022,6 +1030,7 @@ private:
         uint32_t                   disk_ring_own_slots = 0;
         bool                       disk_ring_leased    = false;
         bool                       quarantined         = false;
+        bool                       priority_vram       = false;
     };
 
     void *alloc_tracked(size_t bytes, q4_mem kind);

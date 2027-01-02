@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_ctx.cpp - the SYCL device contexts (q4s_ctx.h; docs/maya-core/GPU_DESIGN.md 3.2 and 3.8): one context over
@@ -25,6 +27,15 @@
 #include <string>
 #if defined(__linux__)
 #    include <dlfcn.h>
+#elif defined(_WIN32) && !defined(__SYCL_DEVICE_ONLY__)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#    include <dxgi1_4.h>
 #endif
 
 namespace {
@@ -167,6 +178,68 @@ uint64_t wsl2_dxcore_free_vram(uint64_t total) {
     ::dlclose(h);
     return best_free;
 }
+#elif defined(_WIN32) && !defined(__SYCL_DEVICE_ONLY__)
+// Query live WDDM dedicated VRAM budget on native Windows via dxgi.dll (zero link dependency).
+// Level Zero's global_mem_size / ext_intel_free_memory can ignore Windows Desktop Window Manager (DWM)
+// and WDDM local video memory budget caps, causing silent weight eviction to system RAM under heavy
+// hybrid-tier pressure. Clamping against IDXGIAdapter3::QueryVideoMemoryInfo keeps resident weights
+// and prompt scratch strictly inside WDDM's dedicated VRAM budget.
+bool win32_dxgi_free_vram(uint64_t total, uint32_t vendor_id, uint64_t & out_free) {
+    out_free = 0;
+    HMODULE h = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (h == nullptr) {
+        return false;
+    }
+    using create_fn_t = HRESULT(WINAPI *)(REFIID, void **);
+    auto create_fn    = reinterpret_cast<create_fn_t>(GetProcAddress(h, "CreateDXGIFactory1"));
+    if (create_fn == nullptr) {
+        FreeLibrary(h);
+        return false;
+    }
+    const GUID iid_factory1 = {0x770aae78u, 0xf26fu, 0x4dbau, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+    const GUID iid_adapter3 = {0x645967a4u, 0x1392u, 0x4310u, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+    IDXGIFactory1 * fac     = nullptr;
+    bool            found   = false;
+    uint64_t        best_diff = UINT64_MAX;
+    uint64_t        best_free = 0;
+    if (SUCCEEDED(create_fn(iid_factory1, reinterpret_cast<void **>(&fac))) && fac != nullptr) {
+        IDXGIAdapter1 * ad1 = nullptr;
+        for (UINT i = 0; fac->EnumAdapters1(i, &ad1) != DXGI_ERROR_NOT_FOUND; ++i) {
+            if (ad1 == nullptr) {
+                continue;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(ad1->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u) {
+                const uint64_t ded = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+                if (ded > (4ull << 30) && (vendor_id == 0u || desc.VendorId == vendor_id)) {
+                    IDXGIAdapter3 * ad3 = nullptr;
+                    if (SUCCEEDED(ad1->QueryInterface(iid_adapter3, reinterpret_cast<void **>(&ad3))) &&
+                        ad3 != nullptr) {
+                        DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+                        if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)) &&
+                            mi.Budget > 0u) {
+                            const uint64_t diff = ded > total ? (ded - total) : (total - ded);
+                            if (diff < best_diff) {
+                                best_diff = diff;
+                                best_free = mi.Budget > mi.CurrentUsage ? (mi.Budget - mi.CurrentUsage) : 0ull;
+                                found     = true;
+                            }
+                        }
+                        ad3->Release();
+                    }
+                }
+            }
+            ad1->Release();
+            ad1 = nullptr;
+        }
+        fac->Release();
+    }
+    FreeLibrary(h);
+    if (found) {
+        out_free = best_free;
+    }
+    return found;
+}
 #endif
 
 [[noreturn]] void ctx_fail(const std::string & what) {
@@ -259,6 +332,25 @@ uint64_t free_memory(const sycl::device & d, uint64_t total, bool is_integrated)
             const uint64_t wddm_pad = std::min<uint64_t>(1024ull << 20, total / 12);
             const uint64_t wsl_free = total > wddm_pad ? total - wddm_pad : total;
             best                    = std::min(best, wsl_free);
+        }
+    }
+#elif defined(_WIN32) && !defined(__SYCL_DEVICE_ONLY__)
+    if (!is_integrated && total > (4ull << 30)) {
+        uint32_t vid = 0x8086u;
+        try {
+            vid = d.get_info<sycl::info::device::vendor_id>();
+        } catch (const sycl::exception &) {
+        }
+        uint64_t dx_free = 0;
+        if (win32_dxgi_free_vram(total, vid, dx_free)) {
+            const uint64_t rt_pad   = std::min<uint64_t>(384ull << 20, total / 24u);
+            const uint64_t capped   = std::min(dx_free, total);
+            const uint64_t win_free = capped > rt_pad ? capped - rt_pad : 0ull;
+            best                    = std::min(best, win_free);
+        } else {
+            const uint64_t wddm_pad = std::min<uint64_t>(1024ull << 20, total / 12u);
+            const uint64_t win_free = total > wddm_pad ? total - wddm_pad : total;
+            best                    = std::min(best, win_free);
         }
     }
 #else

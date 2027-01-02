@@ -45,7 +45,16 @@ enum q4_ds4_op : int32_t {
     q4_ds4_exl3_trellis_mm      = 25,
     q4_ds4_gather_rows          = 26,
     q4_ds4_scatter_add_rows     = 27,
-    q4_ds4_exl3_trellis_moe_t1  = 28
+    q4_ds4_exl3_trellis_moe_t1  = 28,
+    q4_ds4_q6k_mm_p1            = 29,
+    q4_ds4_markov_argmax_q8     = 30,
+    q4_ds4_hc_tap_mean          = 31,
+    q4_ds4_hc_msn               = 32,
+    q4_ds4_kv_rows              = 33,
+    q4_ds4_q80_mm_p1            = 34,
+    q4_ds4_woa_q6k_p1           = 35,
+    q4_ds4_f32_mm               = 36,
+    q4_ds4_moe_group            = 37
 };
 
 struct q4a_ds4 {

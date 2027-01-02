@@ -21,7 +21,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping
+from typing import Any, BinaryIO, Callable, Iterator, Mapping
 
 from .bpe import (
     BaseTokenizer,
@@ -244,7 +244,7 @@ TEKKEN_NUM3_PATTERN = (
     r"|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
-# - joyai-llm (DeepSeek-V3 / JoyAI / Hunyuan-Dense 3-stage Isolated split specification):
+# - joyai-llm / deepseek3 / deepseek-v3 / hy_v4 / hunyuan-dense 3-stage Isolated split specification:
 #   1) 1-3 Unicode digit runs, 2) CJK Unified Ideographs + Hiragana/Katakana runs,
 #   3) ASCII punct+letter prefix, Unicode letter+mark words, punct/symbol runs, and whitespace.
 JOYAI_LLM_PATTERNS: tuple[str, ...] = (
@@ -274,43 +274,107 @@ def _joyai_llm_rules() -> tuple[PreTokRule, ...]:
     )
 
 
-_GGUF_PRE_PROFILES: dict[str, tuple[PreTokRule, ...]] = {
-    "default": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "gpt-2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "qwen2": (
-        PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?(?:_|[^\s\w])+|\s+(?!\S)|\s+|[^\s]", re.IGNORECASE)),
-    ),
-    "qwen4": (
-        PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?(?:_|[^\s\w])+|\s+(?!\S)|\s+|[^\s]", re.IGNORECASE)),
-    ),
-    "deepseek-r1-qwen": (
-        PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?(?:_|[^\s\w])+|\s+(?!\S)|\s+|[^\s]", re.IGNORECASE)),
-    ),
-    "deepseek-v3": (
-        PreTokRule("digits", individual_digits=True),
-        PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
-    ),
-    "deepseek3": (
-        PreTokRule("digits", individual_digits=True),
-        PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
-    ),
-    "deepseek-llm": (
-        PreTokRule("digits", individual_digits=True),
-        PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
-    ),
-    "glm4": (
-        PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
-    ),
-    "llama3": (
-        PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)|[^\r\n\w]?\w+|\d{1,3}| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.IGNORECASE)),
-    ),
-    "smollm": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "nemochonk": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "hy4": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "hy_v4": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "ik2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-    "inkling2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
-}
+class _LazyPreProfileMap(dict[str, tuple[PreTokRule, ...]]):
+    """Profile map that compiles Unicode-property rule tuples lazily on first lookup."""
+
+    def __init__(
+        self,
+        eager: Mapping[str, tuple[PreTokRule, ...]],
+        lazy: Mapping[str, Callable[[], tuple[PreTokRule, ...]]],
+    ) -> None:
+        super().__init__(eager)
+        self._lazy: dict[str, Callable[[], tuple[PreTokRule, ...]]] = dict(lazy)
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(key) or key in self._lazy
+
+    def __getitem__(self, key: str) -> tuple[PreTokRule, ...]:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        factory = self._lazy.get(key)
+        if factory is not None:
+            rules = factory()
+            super().__setitem__(key, rules)
+            return rules
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __iter__(self) -> Iterator[str]:
+        seen: set[str] = set()
+        for key in super().__iter__():
+            seen.add(key)
+            yield key
+        for key in self._lazy:
+            if key not in seen:
+                yield key
+
+    def __len__(self) -> int:
+        return len(set(super().keys()) | set(self._lazy.keys()))
+
+    def keys(self):  # type: ignore[override]
+        all_keys: dict[str, None] = {k: None for k in super().keys()}
+        for k in self._lazy:
+            all_keys.setdefault(k, None)
+        return all_keys.keys()
+
+    def _materialize_all(self) -> None:
+        for key, factory in self._lazy.items():
+            if not super().__contains__(key):
+                super().__setitem__(key, factory())
+
+    def values(self):  # type: ignore[override]
+        self._materialize_all()
+        return super().values()
+
+    def items(self):  # type: ignore[override]
+        self._materialize_all()
+        return super().items()
+
+
+_JOYAI_LLM_PRE_KEYS: tuple[str, ...] = (
+    "deepseek-v3",
+    "deepseek3",
+    "joyai-llm",
+    "hy_v4",
+    "hy4",
+    "hunyuan-dense",
+)
+
+_GGUF_PRE_PROFILES: dict[str, tuple[PreTokRule, ...]] = _LazyPreProfileMap(
+    {
+        "default": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
+        "gpt-2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
+        "qwen2": (
+            PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?(?:_|[^\s\w])+|\s+(?!\S)|\s+|[^\s]", re.IGNORECASE)),
+        ),
+        "qwen4": (
+            PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?(?:_|[^\s\w])+|\s+(?!\S)|\s+|[^\s]", re.IGNORECASE)),
+        ),
+        "deepseek-r1-qwen": (
+            PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)| ?[^\W\d_]+|\d| ?(?:_|[^\s\w])+|\s+(?!\S)|\s+|[^\s]", re.IGNORECASE)),
+        ),
+        "deepseek-llm": (
+            PreTokRule("digits", individual_digits=True),
+            PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
+        ),
+        "glm4": (
+            PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),
+        ),
+        "llama3": (
+            PreTokRule("regex_find", re.compile(r"'(?:[sdmt]|ll|ve|re)|[^\r\n\w]?\w+|\d{1,3}| ?[^\s\w]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.IGNORECASE)),
+        ),
+        "smollm": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
+        "nemochonk": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
+        "ik2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
+        "inkling2": (PreTokRule("regex_find", re.compile(DEFAULT_BPE_PRETOKENIZE_PATTERN)),),
+    },
+    {key: _joyai_llm_rules for key in _JOYAI_LLM_PRE_KEYS},
+)
 
 
 _UNICODE_PROP_ALIASES: dict[str, str] = {
@@ -568,8 +632,6 @@ def from_gguf(
         if pre_key in ("tekken", "tekken-num3"):
             pre_rules = _tekken_num3_rules()
             ignore_merges = True
-        elif pre_key == "joyai-llm":
-            pre_rules = _joyai_llm_rules()
         elif pre_key in _GGUF_PRE_PROFILES:
             pre_rules = _GGUF_PRE_PROFILES[pre_key]
         else:

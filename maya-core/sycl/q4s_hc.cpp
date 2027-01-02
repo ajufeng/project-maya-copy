@@ -252,6 +252,7 @@ template <int NT, uint32_t TYPE> void q4s_hc_up_mix_t(sycl::queue & q, const q4a
 #if Q4_SYCL_SG == 16
     if constexpr (q4s_hc_sg16_fast_type<TYPE>()) {
         if (a.w_up.n_in <= 512) {
+            q4s_check_kernel_once<q4s_k_hc_up_mix_sg16<TYPE>>(q, q4s_hc_mix_sg16_nt, "q4s_hc_up_mix_sg16");
             q.submit([&](sycl::handler & h) {
                 h.parallel_for<q4s_k_hc_up_mix_sg16<TYPE>>(
                     q4s_range((size_t) ((a.n_embd + 7) / 8), (size_t) a.T, 1, q4s_hc_mix_sg16_nt),
@@ -263,6 +264,7 @@ template <int NT, uint32_t TYPE> void q4s_hc_up_mix_t(sycl::queue & q, const q4a
         }
     }
 #endif
+    q4s_check_kernel_once<q4s_k_hc_up_mix<NT, TYPE>>(q, NT, "q4k_hc_up_mix");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_hc_up_mix<NT, TYPE>>(
@@ -274,6 +276,7 @@ template <int NT, uint32_t TYPE> void q4s_hc_up_mix_t(sycl::queue & q, const q4a
 template <int NT> void q4s_hc_combine_t(sycl::queue & q, const q4a_hc_combine & a) {
     if (a.hc <= 8 && (a.n_embd & 3) == 0 && (a.ldr & 3) == 0 && (a.ldb & 3) == 0 &&
         ((((uintptr_t) a.res) | ((uintptr_t) a.blk)) & 15u) == 0u && a.T <= 65535) {
+        q4s_check_kernel_once<q4s_k_hc_combine_vec4<q4s_hc_combine_v4nt>>(q, q4s_hc_combine_v4nt, "q4s_hc_combine_vec4");
         const size_t n4 = (size_t) (a.n_embd >> 2);
         q.submit([&](sycl::handler & h) {
             q4s_lds_acc lds(q4s_lds_size(8u * sizeof(float)), h);
@@ -286,6 +289,7 @@ template <int NT> void q4s_hc_combine_t(sycl::queue & q, const q4a_hc_combine & 
         });
         return;
     }
+    q4s_check_kernel_once<q4s_k_hc_combine<NT>>(q, NT, "q4k_hc_combine");
     const size_t n = (size_t) a.T * (size_t) a.hc * (size_t) a.n_embd;
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
@@ -318,6 +322,7 @@ void q4s_hc_mix_gate(sycl::queue & q, const q4a_hc_mix_gate & a) {
     }
     if ((a.n_embd & 3) == 0 && (a.ldg & 3) == 0 && (a.ldx & 3) == 0 && (a.ldm & 3) == 0 &&
         ((((uintptr_t) a.gate) | ((uintptr_t) a.xn) | ((uintptr_t) a.mixed)) & 15u) == 0u) {
+        q4s_check_kernel_once<q4s_k_hc_mix_gate_vec4<q4s_hc_mix_nt>>(q, q4s_hc_mix_nt, "q4s_hc_mix_gate_vec4");
         const size_t tot4 = (size_t) a.T * (size_t) (a.n_embd >> 2);
         q.submit([&](sycl::handler & h) {
             h.parallel_for<q4s_k_hc_mix_gate_vec4<q4s_hc_mix_nt>>(
@@ -328,6 +333,7 @@ void q4s_hc_mix_gate(sycl::queue & q, const q4a_hc_mix_gate & a) {
         });
         return;
     }
+    q4s_check_kernel_once<q4s_k_hc_mix_gate<q4s_hc_mix_nt>>(q, q4s_hc_mix_nt, "q4k_hc_mix_gate");
     const size_t tot = (size_t) a.T * (size_t) a.n_embd;
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);

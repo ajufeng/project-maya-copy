@@ -1085,6 +1085,12 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_rs_scatter_bf16_entry(const q4a_tp_r
 }
 
 template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_rs_reduce_bf16_entry(const q4a_tp_rs_reduce_bf16 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tp_rs_reduce_bf16<NT>(q4_item(), lds, a);
+}
+
+template <int NT>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_tp_rs_reduce_ag_f32_entry(const q4a_tp_rs_reduce_ag_f32 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tp_rs_reduce_ag_f32<NT>(q4_item(), lds, a);
@@ -1224,7 +1230,16 @@ void launch_unpack_q8s512(q4g_stream_t s, float *dst, const uint8_t *src, const 
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-void launch_rs_reduce_ag_f32(q4g_stream_t s, const q4a_tp_rs_reduce_ag_f32 & a) {
+void launch_rs_reduce_bf16(q4g_stream_t s, const q4a_tp_rs_reduce_bf16 & a) {
+    if (a.chunk_len == 0u || a.n_ranks <= 0) return;
+    const uint32_t v8 = (a.chunk_len + 7u) >> 3;
+    const uint32_t gx = (v8 + (uint32_t) q4k_tp_nt - 1u) / (uint32_t) q4k_tp_nt;
+    void (*k)(const q4a_tp_rs_reduce_bf16) = &q4g_tp_rs_reduce_bf16_entry<q4k_tp_nt>;
+    Q4_LAUNCH(k, dim3(gx > 0u ? gx : 1u, 1u, 1u), dim3((unsigned) q4k_tp_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+[[maybe_unused]] void launch_rs_reduce_ag_f32(q4g_stream_t s, const q4a_tp_rs_reduce_ag_f32 & a) {
     if (a.chunk_len == 0u || a.n_ranks <= 0) return;
     const uint32_t v8 = (a.chunk_len + 7u) >> 3;
     const uint32_t gx = (v8 + (uint32_t) q4k_tp_nt - 1u) / (uint32_t) q4k_tp_nt;
@@ -1343,8 +1358,8 @@ bool q4g_tp_large_dma_enabled(int n_ranks) {
     return q4g_tp_parse_bool_env("MAYA_TP_LARGE_DMA", def);
 }
 
-bool q4g_tp_large_q8_enabled(int n_ranks) {
-    return q4g_tp_parse_bool_env("MAYA_TP_LARGE_Q8", n_ranks >= 5);
+bool q4g_tp_large_q8_enabled(int n_ranks, bool multi_numa = false) {
+    return q4g_tp_parse_bool_env("MAYA_TP_LARGE_Q8", n_ranks >= 5 || (multi_numa && n_ranks >= 3));
 }
 
 // Parse MAYA_TP_AR_FAST_HOSTMAP=auto|1|0:
@@ -3453,7 +3468,11 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
         if (g_tp_test_force_unsupported_atomic_link.load(std::memory_order_acquire)) {
             native_atomic_link_ok = false;
         }
-        if (platform_map_cap_ok && !g_tp_test_fail_host_map_probe.load(std::memory_order_acquire)) {
+        // #1890: Never allocate host-mapped probe memory or run cross-BAR1 kernel reads/atomics/spins
+        // when NativeAtomicSupported == 0 (consumer PCIe / chipset PCH DMI bridges). Probe ONLY pure
+        // posted-write MemcpyPeerAsync PUSH so non-atomic links qualify safely for P2pA2aCopy.
+        if (native_atomic_link_ok && platform_map_cap_ok &&
+            !g_tp_test_fail_host_map_probe.load(std::memory_order_acquire)) {
             void * hf_raw = nullptr;
             if (q4g_malloc_host_mapped(&hf_raw, kHostRecB) == Q4G(Success) && hf_raw != nullptr) {
                 h_fault_chk = static_cast<uint32_t *>(hf_raw);
@@ -3492,34 +3511,36 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
         Q4G_CHECK(Q4G(SetDevice)(remote_dev));
         Q4G_CHECK(Q4G(StreamCreateWithFlags)(&s_b, Q4G(StreamNonBlocking)));
         Q4G_CHECK(Q4G(EventCreateWithFlags)(&ev_b, Q4G(EventDisableTiming)));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_src), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_wdst), kPatBytes));
         Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_cpdst), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_pullsrc), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_d2dsrc), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_sig), 2u * sizeof(uint64_t)));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_cas), sizeof(uint32_t)));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_cas64), sizeof(uint64_t)));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_obs), kObsBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb), kArbSlotB));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_go), sizeof(uint32_t)));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_won1), kArbWonB));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_obs1), kArbSlotB));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_ok1), sizeof(uint32_t)));
-        Q4G_CHECK(Q4G(MemcpyAsync)(d_b_src, h_pat, kPatBytes, Q4G(MemcpyHostToDevice), s_b));
-        Q4G_CHECK(Q4G(MemcpyAsync)(d_b_pullsrc, h_pat_pull, kPatBytes, Q4G(MemcpyHostToDevice), s_b));
-        Q4G_CHECK(Q4G(MemcpyAsync)(d_b_d2dsrc, h_pat_d2d, kPatBytes, Q4G(MemcpyHostToDevice), s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_wdst, 0, kPatBytes, s_b));
         Q4G_CHECK(Q4G(MemsetAsync)(d_b_cpdst, 0, kPatBytes, s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_sig, 0, 2u * sizeof(uint64_t), s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_cas, 0, sizeof(uint32_t), s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_cas64, 0, sizeof(uint64_t), s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_obs, 0, kObsBytes, s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb, 0, kArbSlotB, s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_go, 0, sizeof(uint32_t), s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_won1, 0, kArbWonB, s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_obs1, 0, kArbSlotB, s_b));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_ok1, 0, sizeof(uint32_t), s_b));
+        if (native_atomic_link_ok) {
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_src), kPatBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_wdst), kPatBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_pullsrc), kPatBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_d2dsrc), kPatBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_sig), 2u * sizeof(uint64_t)));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_cas), sizeof(uint32_t)));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_cas64), sizeof(uint64_t)));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_obs), kObsBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb), kArbSlotB));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_go), sizeof(uint32_t)));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_won1), kArbWonB));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_obs1), kArbSlotB));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_b_arb_ok1), sizeof(uint32_t)));
+            Q4G_CHECK(Q4G(MemcpyAsync)(d_b_src, h_pat, kPatBytes, Q4G(MemcpyHostToDevice), s_b));
+            Q4G_CHECK(Q4G(MemcpyAsync)(d_b_pullsrc, h_pat_pull, kPatBytes, Q4G(MemcpyHostToDevice), s_b));
+            Q4G_CHECK(Q4G(MemcpyAsync)(d_b_d2dsrc, h_pat_d2d, kPatBytes, Q4G(MemcpyHostToDevice), s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_wdst, 0, kPatBytes, s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_sig, 0, 2u * sizeof(uint64_t), s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_cas, 0, sizeof(uint32_t), s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_cas64, 0, sizeof(uint64_t), s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_obs, 0, kObsBytes, s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb, 0, kArbSlotB, s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_go, 0, sizeof(uint32_t), s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_won1, 0, kArbWonB, s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_obs1, 0, kArbSlotB, s_b));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_b_arb_ok1, 0, sizeof(uint32_t), s_b));
+        }
         Q4G_CHECK(Q4G(EventRecord)(ev_b, s_b));
         if (wait_ev_until(remote_dev, s_b, ev_b) != TpProbeWaitStatus::Completed) {
             cleanup();
@@ -3530,35 +3551,39 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
         Q4G_CHECK(Q4G(SetDevice)(exec_dev));
         Q4G_CHECK(Q4G(StreamCreateWithFlags)(&s_a, Q4G(StreamNonBlocking)));
         Q4G_CHECK(Q4G(EventCreateWithFlags)(&ev_a, Q4G(EventDisableTiming)));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_dst), kF32Bytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_in), kF32Bytes));
         Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_cpsrc), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_pulldst), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_d2ddst), kPatBytes));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_arb_won0), kArbWonB));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_arb_obs0), kArbSlotB));
-        Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_arb_ok0), sizeof(uint32_t)));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_a_dst, 0, kF32Bytes, s_a));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_a_pulldst, 0, kPatBytes, s_a));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_a_d2ddst, 0, kPatBytes, s_a));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_a_arb_won0, 0, kArbWonB, s_a));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_a_arb_obs0, 0, kArbSlotB, s_a));
-        Q4G_CHECK(Q4G(MemsetAsync)(d_a_arb_ok0, 0, sizeof(uint32_t), s_a));
-        Q4G_CHECK(Q4G(MemcpyAsync)(d_a_in, h_ref, kF32Bytes, Q4G(MemcpyHostToDevice), s_a));
         Q4G_CHECK(Q4G(MemcpyAsync)(d_a_cpsrc, h_pat, kPatBytes, Q4G(MemcpyHostToDevice), s_a));
+        if (native_atomic_link_ok) {
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_dst), kF32Bytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_in), kF32Bytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_pulldst), kPatBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_d2ddst), kPatBytes));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_arb_won0), kArbWonB));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_arb_obs0), kArbSlotB));
+            Q4G_CHECK(Q4G(Malloc)(reinterpret_cast<void **>(&d_a_arb_ok0), sizeof(uint32_t)));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_a_dst, 0, kF32Bytes, s_a));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_a_pulldst, 0, kPatBytes, s_a));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_a_d2ddst, 0, kPatBytes, s_a));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_a_arb_won0, 0, kArbWonB, s_a));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_a_arb_obs0, 0, kArbSlotB, s_a));
+            Q4G_CHECK(Q4G(MemsetAsync)(d_a_arb_ok0, 0, sizeof(uint32_t), s_a));
+            Q4G_CHECK(Q4G(MemcpyAsync)(d_a_in, h_ref, kF32Bytes, Q4G(MemcpyHostToDevice), s_a));
+        }
 
         const auto t_start = std::chrono::steady_clock::now();
 
-        // 1. Kernel read from remote_dev -> exec_dev
-        const uint16_t * srcs[1] = { d_b_src };
-        launch_reduce_bf16(s_a, d_a_dst, nullptr, srcs, 1, kN);
-        Q4G_CHECK(Q4G(MemcpyAsync)(h_out, d_a_dst, kF32Bytes, Q4G(MemcpyDeviceToHost), s_a));
+        // 1 & 2. Cross-BAR1 kernel read / direct write (STRICTLY gated on native_atomic_link_ok; #1890).
+        if (native_atomic_link_ok) {
+            const uint16_t * srcs[1] = { d_b_src };
+            launch_reduce_bf16(s_a, d_a_dst, nullptr, srcs, 1, kN);
+            Q4G_CHECK(Q4G(MemcpyAsync)(h_out, d_a_dst, kF32Bytes, Q4G(MemcpyDeviceToHost), s_a));
 
-        // 2. Kernel write from exec_dev -> remote_dev
-        uint16_t * wdsts[1] = { d_b_wdst };
-        launch_pack_push_bf16(s_a, wdsts, d_a_in, 1, kN);
+            uint16_t * wdsts[1] = { d_b_wdst };
+            launch_pack_push_bf16(s_a, wdsts, d_a_in, 1, kN);
+        }
 
-        // 3a. Independent MemcpyPeerAsync PUSH verification: exec_dev -> remote_dev on exec_dev stream (N03).
+        // 3a. Independent MemcpyPeerAsync PUSH verification: exec_dev -> remote_dev on exec_dev stream (posted write,
+        // safe on all PCIe / PCH topologies).
         bool copy_push_submit_ok = !q4g_peer_is_force_copy_fail(exec_dev, remote_dev);
         if (copy_push_submit_ok) {
             q4g_peer_note_diag(0, 0, 0, 0, 1, 0, 0);
@@ -3574,8 +3599,8 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
             }
         }
 
-        // 3b. Independent MemcpyPeerAsync PULL verification: remote_dev -> exec_dev on exec_dev stream (N03).
-        bool copy_pull_submit_ok = !q4g_peer_is_force_pull_copy_fail(exec_dev, remote_dev);
+        // 3b & 3c. Cross-BAR1 non-posted DMA PULL probes (STRICTLY gated on native_atomic_link_ok; #1890).
+        bool copy_pull_submit_ok = native_atomic_link_ok && !q4g_peer_is_force_pull_copy_fail(exec_dev, remote_dev);
         if (copy_pull_submit_ok) {
             q4g_peer_note_diag(0, 0, 0, 0, 1, 0, 0);
             const q4g_error_t pl_e =
@@ -3593,8 +3618,7 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
             Q4G_CHECK(Q4G(MemcpyAsync)(h_pull_back, d_a_pulldst, kPatBytes, Q4G(MemcpyDeviceToHost), s_a));
         }
 
-        // 3c. Independent MemcpyAsync(D2D) PULL verification: remote_dev -> exec_dev on exec_dev stream (N03).
-        bool copy_d2d_submit_ok = !q4g_peer_is_force_d2d_pull_fail(exec_dev, remote_dev);
+        bool copy_d2d_submit_ok = native_atomic_link_ok && !q4g_peer_is_force_d2d_pull_fail(exec_dev, remote_dev);
         if (copy_d2d_submit_ok) {
             const q4g_error_t d2d_e =
                 Q4G(MemcpyAsync)(d_a_d2ddst, d_b_d2dsrc, kPatBytes, Q4G(MemcpyDeviceToDevice), s_a);
@@ -3611,32 +3635,48 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
             Q4G_CHECK(Q4G(MemcpyAsync)(h_d2d_back, d_a_d2ddst, kPatBytes, Q4G(MemcpyDeviceToHost), s_a));
         }
 
-        // 4. System-ordered release/acquire signal + optional 32b/64b CAS (ONLY when native_atomic_link_ok!)
-        // + LIVE host-polling visibility (B04: skip remote CAS completely when atomic link is unsupported/unknown!).
+        // 4. System-ordered release/acquire signal + 32b/64b CAS + LIVE host-polling visibility.
+        // #1890: STRICTLY gated on native_atomic_link_ok! Never issue cross-BAR1 signal/observe or
+        // host-mapped DMI spin-wait probes on non-atomic PCIe / PCH bridges.
         constexpr uint64_t kMagic   = 0x13579bdf2468ace0ull;
         constexpr uint64_t kExpFlag = kMagic ^ 0x5a5a5a5a5a5a5a5aull;
-        uint32_t * const probe_cas32 = native_atomic_link_ok ? d_b_cas : nullptr;
-        uint64_t * const probe_cas64 = native_atomic_link_ok ? d_b_cas64 : nullptr;
+        bool live_host_vis_ok = false;
         if (native_atomic_link_ok) {
             g_tp_test_atomic_probe_launches.fetch_add(1u, std::memory_order_relaxed);
-        }
-        q4a_tp_probe_signal sa{ d_b_sig, d_b_sig + 1, probe_cas32, probe_cas64, d_fault_chk, kMagic, 1ULL << 29 };
-        Q4_LAUNCH((&q4g_tp_probe_signal_entry), dim3(1u), dim3(64u), 0, s_a, sa);
-        Q4G_CHECK(Q4G(GetLastError)());
-        Q4G_CHECK(Q4G(EventRecord)(ev_a, s_a));
+            q4a_tp_probe_signal sa{ d_b_sig, d_b_sig + 1, d_b_cas, d_b_cas64, d_fault_chk, kMagic, 1ULL << 29 };
+            Q4_LAUNCH((&q4g_tp_probe_signal_entry), dim3(1u), dim3(64u), 0, s_a, sa);
+            Q4G_CHECK(Q4G(GetLastError)());
+            Q4G_CHECK(Q4G(EventRecord)(ev_a, s_a));
 
-        Q4G_CHECK(Q4G(SetDevice)(remote_dev));
-        q4a_tp_probe_observe ob{ d_b_sig, d_b_sig + 1, probe_cas32, probe_cas64, d_b_obs, kExpFlag, 1ULL << 29 };
-        Q4_LAUNCH((&q4g_tp_probe_observe_entry), dim3(1u), dim3(64u), 0, s_b, ob);
-        Q4G_CHECK(Q4G(GetLastError)());
-        Q4G_CHECK(Q4G(EventRecord)(ev_b, s_b));
+            Q4G_CHECK(Q4G(SetDevice)(remote_dev));
+            q4a_tp_probe_observe ob{ d_b_sig, d_b_sig + 1, d_b_cas, d_b_cas64, d_b_obs, kExpFlag, 1ULL << 29 };
+            Q4_LAUNCH((&q4g_tp_probe_observe_entry), dim3(1u), dim3(64u), 0, s_b, ob);
+            Q4G_CHECK(Q4G(GetLastError)());
+            Q4G_CHECK(Q4G(EventRecord)(ev_b, s_b));
 
-        // B04: Poll mapped host memory BEFORE completion fence to verify live ready/payload visibility!
-        bool live_host_vis_ok = false;
-        if (d_fault_chk != nullptr && h_fault_chk != nullptr &&
-            !g_tp_test_fail_probe_live_vis.load(std::memory_order_acquire)) {
+            // B04: Poll mapped host memory BEFORE completion fence to verify live ready/payload visibility!
+            if (d_fault_chk != nullptr && h_fault_chk != nullptr &&
+                !g_tp_test_fail_probe_live_vis.load(std::memory_order_acquire)) {
 #if !defined(Q4_GPU_EMU)
-            while (std::chrono::steady_clock::now() < deadline) {
+                while (std::chrono::steady_clock::now() < deadline) {
+                    if (q4g_tp_host_load_acq_u32(&h_fault_chk[0]) == 1u) {
+                        live_host_vis_ok = true;
+                        for (uint32_t k = 1u; k < (uint32_t) q4k_tp_fault_words; ++k) {
+                            const uint32_t exp_w = kProbeHostMagicBase ^ (k * 0x01010101u) ^ (uint32_t) (kMagic & 0xffffu);
+                            if (h_fault_chk[k] != exp_w) {
+                                live_host_vis_ok = false;
+                                break;
+                            }
+                        }
+                        q4g_tp_host_store_rel_u32(&h_fault_chk[8], 1u);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(25));
+                }
+                if (!live_host_vis_ok) {
+                    q4g_tp_host_store_rel_u32(&h_fault_chk[8], 1u);  // unblock device ack wait so kernel drains cleanly
+                }
+#else
                 if (q4g_tp_host_load_acq_u32(&h_fault_chk[0]) == 1u) {
                     live_host_vis_ok = true;
                     for (uint32_t k = 1u; k < (uint32_t) q4k_tp_fault_words; ++k) {
@@ -3647,39 +3687,28 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
                         }
                     }
                     q4g_tp_host_store_rel_u32(&h_fault_chk[8], 1u);
-                    break;
                 }
-                std::this_thread::sleep_for(std::chrono::microseconds(25));
-            }
-            if (!live_host_vis_ok) {
-                q4g_tp_host_store_rel_u32(&h_fault_chk[8], 1u);  // unblock device ack wait so kernel drains cleanly
-            }
-#else
-            if (q4g_tp_host_load_acq_u32(&h_fault_chk[0]) == 1u) {
-                live_host_vis_ok = true;
-                for (uint32_t k = 1u; k < (uint32_t) q4k_tp_fault_words; ++k) {
-                    const uint32_t exp_w = kProbeHostMagicBase ^ (k * 0x01010101u) ^ (uint32_t) (kMagic & 0xffffu);
-                    if (h_fault_chk[k] != exp_w) {
-                        live_host_vis_ok = false;
-                        break;
-                    }
-                }
-                q4g_tp_host_store_rel_u32(&h_fault_chk[8], 1u);
-            }
 #endif
-        }
+            }
 
-        if (wait_ev_until(exec_dev, s_a, ev_a) != TpProbeWaitStatus::Completed ||
-            wait_ev_until(remote_dev, s_b, ev_b) != TpProbeWaitStatus::Completed) {
-            cleanup();
-            if (fatal_err) throw std::runtime_error("q4g_tp_probe_p2p_capabilities: fatal wait error on probe exec");
-            return false;
+            if (wait_ev_until(exec_dev, s_a, ev_a) != TpProbeWaitStatus::Completed ||
+                wait_ev_until(remote_dev, s_b, ev_b) != TpProbeWaitStatus::Completed) {
+                cleanup();
+                if (fatal_err) throw std::runtime_error("q4g_tp_probe_p2p_capabilities: fatal wait error on probe exec");
+                return false;
+            }
+        } else {
+            Q4G_CHECK(Q4G(SetDevice)(exec_dev));
+            Q4G_CHECK(Q4G(EventRecord)(ev_a, s_a));
+            if (wait_ev_until(exec_dev, s_a, ev_a) != TpProbeWaitStatus::Completed) {
+                cleanup();
+                if (fatal_err) throw std::runtime_error("q4g_tp_probe_p2p_capabilities: fatal wait error on copy push probe");
+                return false;
+            }
         }
 
         // 5. B04: Competing two-device 64-round system-scope 64-bit atomic CAS arbitration probe
         // with order-independent atomic arrival barrier and checked start result.
-        // Skip ALL remote atomic add/swap kernels cleanly when native_atomic_link_ok is false/unknown,
-        // preserving independent read/write/copy/host-visibility probe evidence!
         if (native_atomic_link_ok) {
             g_tp_test_atomic_probe_launches.fetch_add(1u, std::memory_order_relaxed);
             Q4G_CHECK(Q4G(SetDevice)(exec_dev));
@@ -3710,10 +3739,10 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_start).count();
 
         Q4G_CHECK(Q4G(SetDevice)(remote_dev));
-        Q4G_CHECK(Q4G(MemcpyAsync)(h_wback, d_b_wdst, kPatBytes, Q4G(MemcpyDeviceToHost), s_b));
         Q4G_CHECK(Q4G(MemcpyAsync)(h_copy_back, d_b_cpdst, kPatBytes, Q4G(MemcpyDeviceToHost), s_b));
-        Q4G_CHECK(Q4G(MemcpyAsync)(h_obs, d_b_obs, kObsBytes, Q4G(MemcpyDeviceToHost), s_b));
         if (native_atomic_link_ok) {
+            Q4G_CHECK(Q4G(MemcpyAsync)(h_wback, d_b_wdst, kPatBytes, Q4G(MemcpyDeviceToHost), s_b));
+            Q4G_CHECK(Q4G(MemcpyAsync)(h_obs, d_b_obs, kObsBytes, Q4G(MemcpyDeviceToHost), s_b));
             Q4G_CHECK(Q4G(MemcpyAsync)(h_arb_won1, d_b_arb_won1, kArbWonB, Q4G(MemcpyDeviceToHost), s_b));
             Q4G_CHECK(Q4G(MemcpyAsync)(h_arb_obs1, d_b_arb_obs1, kArbSlotB, Q4G(MemcpyDeviceToHost), s_b));
             Q4G_CHECK(Q4G(MemcpyAsync)(h_arb_final, d_b_arb, kArbSlotB, Q4G(MemcpyDeviceToHost), s_b));
@@ -3740,12 +3769,12 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
             }
         }
 
-        bool read_ok = true;
-        for (size_t i = 0; i < kN; ++i) {
+        bool read_ok = native_atomic_link_ok;
+        for (size_t i = 0; i < kN && read_ok; ++i) {
             if (h_out[i] != h_ref[i]) { read_ok = false; break; }
         }
-        bool write_ok = true;
-        for (size_t i = 0; i < kN; ++i) {
+        bool write_ok = native_atomic_link_ok;
+        for (size_t i = 0; i < kN && write_ok; ++i) {
             if (h_wback[i] != h_pat[i]) { write_ok = false; break; }
         }
         bool copy_push_ok = copy_push_submit_ok;
@@ -3766,10 +3795,9 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
                 if (h_d2d_back[i] != h_pat_d2d[i]) { copy_d2d_ok = false; break; }
             }
         }
-        // B04 + P6-HF1: Keep non-atomic ordered-store + host-visibility distinct from competing native-atomic CAS.
-        const bool host_vis_ok = live_host_vis_ok && d_fault_chk != nullptr && h_fault_chk != nullptr &&
-                                 q4g_tp_host_load_acq_u32(&h_fault_chk[9]) == 1u;
-        const bool ordered_store_ok = (h_obs[0] == 1ull && h_obs[1] == kMagic && host_vis_ok);
+        const bool host_vis_ok = native_atomic_link_ok && live_host_vis_ok && d_fault_chk != nullptr &&
+                                 h_fault_chk != nullptr && q4g_tp_host_load_acq_u32(&h_fault_chk[9]) == 1u;
+        const bool ordered_store_ok = native_atomic_link_ok && (h_obs[0] == 1ull && h_obs[1] == kMagic && host_vis_ok);
         const bool sig_ok = (ordered_store_ok && h_obs[2] == 1ull &&
                              h_obs[3] == kProbeCas64Expected && cas_arb_ok);
 
@@ -3790,7 +3818,7 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
         caps.copy_pull_ok            = !forced_fail && !forced_pull_fail && copy_pull_ok;
         caps.copy_d2d_pull_ok        = !forced_fail && !forced_d2d_fail && copy_d2d_ok;
         caps.latency_us              = (elapsed_us > 0.0) ? elapsed_us : 0.001;
-        caps.bw_gbps                 = (elapsed_us > 0.0) ? (((double) kPatBytes * 5.0) / (elapsed_us * 1e3)) : 0.0;
+        caps.bw_gbps                 = (elapsed_us > 0.0) ? (((double) kPatBytes * (native_atomic_link_ok ? 5.0 : 1.0)) / (elapsed_us * 1e3)) : 0.0;
     } catch (...) {
         caps.kernel_read_ok   = false;
         caps.kernel_write_ok  = false;
@@ -3825,7 +3853,7 @@ bool q4g_tp_probe_p2p_capabilities(int exec_dev, int remote_dev, q4g_peer_edge_c
         return false;
     }
     return caps.kernel_read_ok && caps.kernel_write_ok && caps.host_vis_ok &&
-           (caps.native_atomic_supported ? (caps.cas_arb_ok && caps.ordered_sig_ok) : caps.ordered_store_ok);
+           caps.native_atomic_supported && caps.cas_arb_ok && caps.ordered_sig_ok;
 }
 
 // Unified directed physical-pair peer probe keyed by (physical_id(exec_dev), physical_id(remote_dev), expected_gen).
@@ -3843,7 +3871,7 @@ bool q4g_tp_ensure_p2p_pair(int exec_dev, int remote_dev, bool peer_disabled, ui
         if (!c.can_access_peer || !c.kernel_read_ok || !c.kernel_write_ok || !c.host_vis_ok) {
             return false;
         }
-        return c.native_atomic_supported ? (c.cas_arb_ok && c.ordered_sig_ok) : c.ordered_store_ok;
+        return c.native_atomic_supported && c.cas_arb_ok && c.ordered_sig_ok;
     };
     q4g_peer_edge_caps cached{};
     if (q4g_peer_get_edge_for_gen(exec_dev, remote_dev, expected_gen, cached) &&
@@ -4771,6 +4799,8 @@ struct TpA2aCommunicator::Impl {
     bool                          eager_reads_pending = false;
     size_t                        slot_stride = 0;
     int                           push_slot   = 0;
+    uint32_t                      p2p_copy_fast_streak = 0u;
+    q4g_stream_t                  p2p_copy_fast_streams[q4k_tp_max_ranks] = {};
 
     std::vector<uint16_t *>       d_send_bf16;            // [N] on devices[r]
     std::vector<uint16_t *>       d_h2d_bf16;             // [N] on devices[r] (for full-duplex H2D)
@@ -4829,6 +4859,8 @@ struct TpA2aCommunicator::Impl {
 
     // Unified host-mapped fault records & device-local HBM single-winner flags across barrier/device_sync/fast_1k.
     uint32_t *                    h_fault               = nullptr;  // [N * q4k_tp_fault_words]
+    std::atomic<uint32_t>         sw_fault_flag{ 0u };              // Plain host-RAM fallback for set_test_inject_fault when h_fault == nullptr
+    uint32_t                      sw_fault_words[q4k_tp_fault_words] = {};
     std::vector<uint32_t *>       d_fault;                          // [N] device-mapped pointers into h_fault
     std::vector<uint32_t *>       d_fault_winner;                   // [N] 1 u32 in device HBM per rank
     bool                          all_fault_ready       = false;
@@ -5077,14 +5109,17 @@ struct TpA2aCommunicator::Impl {
     bool should_use_multi_numa_host_summer(size_t n_floats) const noexcept {
         const size_t n     = devices.size();
         const size_t min_f = (test_striped_min_floats > 0u) ? test_striped_min_floats : 98304u;
-        return active == AllReduceMode::P2pA2aDirect && n > 1u && n_floats >= min_f && is_multi_numa &&
-               h_reduced_buf[0].ptr != nullptr && q4g_tp_large_dma_enabled((int) n);
+        return (active == AllReduceMode::P2pA2aDirect || active == AllReduceMode::P2pA2aCopy) && n > 1u &&
+               n_floats >= min_f && is_multi_numa && h_reduced_buf[0].ptr != nullptr &&
+               q4g_tp_large_dma_enabled((int) n);
     }
 
     bool should_use_p2p_rs_ag(size_t n_floats, bool has_residual) const noexcept {
         const size_t n = devices.size();
-        return active == AllReduceMode::P2pA2aDirect && n > 1u && n_floats >= 16384u && !has_residual && full_p2p &&
-               full_p2p_copy && rs_chunk_cap > 0u && q4g_tp_rs_ag_enabled();
+        const bool mode_ok =
+            (active == AllReduceMode::P2pA2aDirect && n > 1u && full_p2p && full_p2p_copy) ||
+            (active == AllReduceMode::P2pA2aCopy && n >= 3u && full_p2p_copy);
+        return mode_ok && n_floats >= 16384u && !has_residual && rs_chunk_cap > 0u && q4g_tp_rs_ag_enabled();
     }
 
     void ensure_teardown_qnode_capacity(size_t min_graphs = 0u) {
@@ -5505,6 +5540,8 @@ struct TpA2aCommunicator::Impl {
 
     void clear_fault_buffers_checked() {
         const int n = (int) devices.size();
+        sw_fault_flag.store(0u, std::memory_order_release);
+        std::memset(sw_fault_words, 0, sizeof(sw_fault_words));
         if (h_fault != nullptr) {
             std::memset(h_fault, 0, (size_t) n * (size_t) q4k_tp_fault_words * sizeof(uint32_t));
             for (int r = 0; r < n; ++r) {
@@ -6108,7 +6145,28 @@ struct TpA2aCommunicator::Impl {
             if (out) *out = latched_fault;
             return true;
         }
-        if (h_fault == nullptr) return false;
+        if (h_fault == nullptr) {
+            if (sw_fault_flag.load(std::memory_order_acquire) != 0u) {
+                BarrierFaultInfo fi{};
+                fi.faulted = true;
+                fi.seq     = sw_fault_words[1u];
+                fi.rank    = sw_fault_words[2u];
+                fi.peer    = sw_fault_words[3u];
+                fi.block   = sw_fault_words[4u];
+                fi.seq_hi  = sw_fault_words[5u];
+                fi.algo_id = sw_fault_words[6u];
+                fi.status  = sw_fault_words[7u];
+                drain_unresolved.store(true, std::memory_order_release);
+                latched_fault = fi;
+                fault_latched.store(true, std::memory_order_release);
+                quarantined.store(true, std::memory_order_release);
+                invalidate_all_graphs();
+                wake_preflight_abort_under_fault_mu(PreflightErrCode::Fault);
+                if (out) *out = fi;
+                return true;
+            }
+            return false;
+        }
         const int n = (int) devices.size();
         const volatile uint32_t * hf = h_fault;
         int found_idx = -1;
@@ -7744,6 +7802,7 @@ struct TpA2aCommunicator::Impl {
     void enqueue_p2p_rs_ag(const std::vector<const float *> &rank_in,
                            const std::vector<float *> &rank_out,
                            size_t n_floats) {
+        p2p_copy_fast_streak = 0u;
         const int n = (int) devices.size();
         if (!rs_recv_ready && rs_chunk_cap > 0u) {
             const size_t rs_bytes = (size_t) n * (size_t) rs_chunk_cap * sizeof(uint16_t);
@@ -7794,8 +7853,10 @@ struct TpA2aCommunicator::Impl {
         if (!rs_recv_ready) {
             throw std::runtime_error("TpA2aCommunicator: d_rs_recv banks not ready");
         }
-        // A07: RS/AG writes into bank 0 (d_send_bf16[r]); wait for any prior remote readers of bank 0 first!
+        // A07: RS/AG uses bank 0 (d_send_bf16[r]) for Phase 1 scatter and bank 1 (d_send_bf16[r] + slot_stride)
+        // for Phase 2 BF16 all-gather; wait for any prior remote readers of both banks first!
         wait_send_bank_if_needed(0, streams.data(), false);
+        wait_send_bank_if_needed(1, streams.data(), false);
 
         // Widen reduce-scatter chunk ceiling division to size_t (subtraction-based, zero 32-bit overflow!).
         const size_t   nf_sz       = n_floats;
@@ -7808,8 +7869,8 @@ struct TpA2aCommunicator::Impl {
         const uint32_t sl          = rs_slot & 1u;
         rs_slot ^= 1u;
 
-        // Phase 1: Every rank packs its FP32 partial to local BF16 at full HBM2 bandwidth,
-        // then pushes each peer's chunk via Copy Engine DMA.
+        // Phase 1: Every rank packs its FP32 partial to local BF16 (bank 0) at full HBM2 bandwidth,
+        // then pushes each peer's chunk via Copy Engine posted-write DMA.
         for (int r = 0; r < n; ++r) {
             Q4G_CHECK(Q4G(SetDevice)(devices[r]));
             maybe_fail_launch_rank(r);
@@ -7833,8 +7894,8 @@ struct TpA2aCommunicator::Impl {
         }
         record_send_bank_done(0, streams.data(), false);
 
-        // Phase 2: Every rank waits on all peers' scatter events, reduces its owned chunk in exact 0..N-1 order,
-        // and pushes FP32 float4 results into every peer's rank_out[p] slice.
+        // Phase 2: Every rank waits on all peers' scatter events, reduces its owned chunk in exact 0..N-1 order
+        // into local BF16 (bank 1), and pushes BF16 (2 B/elem, 50% less PCIe traffic than FP32) via posted-write DMA.
         for (int r = 0; r < n; ++r) {
             Q4G_CHECK(Q4G(SetDevice)(devices[r]));
             for (int p = 0; p < n; ++p) {
@@ -7848,29 +7909,26 @@ struct TpA2aCommunicator::Impl {
                                          : 0u;
             (void) chunk_elems;
             if (c_len > 0u) {
-                q4a_tp_rs_reduce_ag_f32 rag{};
-                rag.local_recv   = d_rs_recv[sl][r];
-                rag.chunk_len    = c_len;
-                rag.chunk_stride = rs_chunk_cap;
-                rag.n_ranks      = n;
-                rag.my_rank      = r;
-                for (int p = 0; p < n; ++p) {
-                    rag.out_peers[p] = (p == r) ? (rank_out[r] + c_start) : nullptr;
-                }
-                launch_rs_reduce_ag_f32(streams[r], rag);
-                const size_t c_bytes = (size_t) c_len * sizeof(float);
+                uint16_t * const my_ag = d_send_bf16[r] + slot_stride + c_start;
+                q4a_tp_rs_reduce_bf16 rbf{};
+                rbf.local_recv   = d_rs_recv[sl][r];
+                rbf.dst_bf16     = my_ag;
+                rbf.chunk_len    = c_len;
+                rbf.chunk_stride = rs_chunk_cap;
+                rbf.n_ranks      = n;
+                launch_rs_reduce_bf16(streams[r], rbf);
+                const size_t c_bytes = (size_t) c_len * sizeof(uint16_t);
                 for (int k = 1; k < n; ++k) {
                     const int p = (r + k) % n;
                     q4g_peer_note_diag(0, 0, 0, 0, 1, 0, 0);
-                    Q4G_CHECK(Q4G(MemcpyPeerAsync)(rank_out[p] + c_start, devices[p],
-                                                   rank_out[r] + c_start, devices[r],
-                                                   c_bytes, streams[r]));
+                    Q4G_CHECK(Q4G(MemcpyPeerAsync)(d_send_bf16[p] + slot_stride + c_start, devices[p],
+                                                   my_ag, devices[r], c_bytes, streams[r]));
                 }
             }
             Q4G_CHECK(Q4G(EventRecord)(done_ev[r], streams[r]));
         }
 
-        // Phase 3: Ensure every rank's stream waits for all peers' broadcast writes into its rank_out[r].
+        // Phase 3: Wait for all peers' BF16 broadcast chunks and unpack bit-identically into rank_out[r].
         for (int r = 0; r < n; ++r) {
             Q4G_CHECK(Q4G(SetDevice)(devices[r]));
             for (int p = 0; p < n; ++p) {
@@ -7878,7 +7936,9 @@ struct TpA2aCommunicator::Impl {
                     Q4G_CHECK(Q4G(StreamWaitEvent)(streams[r], done_ev[p], 0));
                 }
             }
+            launch_unpack_bf16(streams[r], rank_out[r], d_send_bf16[r] + slot_stride, nullptr, nf_sz);
         }
+        record_send_bank_done(1, streams.data(), false);
         eager_reads_pending = false;
     }
 
@@ -7888,6 +7948,7 @@ struct TpA2aCommunicator::Impl {
                           const std::vector<const float *> &rank_residual,
                           bool record_fork_join,
                           const q4g_stream_t *use_streams = nullptr) {
+        p2p_copy_fast_streak = 0u;
         const int n = (int) devices.size();
         const q4g_stream_t *st = use_streams ? use_streams : streams.data();
         const size_t bf16_bytes = n_floats * sizeof(uint16_t);
@@ -7903,27 +7964,26 @@ struct TpA2aCommunicator::Impl {
             }
         }
 
-        // A07: Wait for any prior readers of send bank 0 across Direct/RS/Copy/Host before overwriting d_send_bf16[r].
-        wait_send_bank_if_needed(0, st, record_fork_join);
+        const int    sl  = record_fork_join ? 0 : push_slot;
+        if (!record_fork_join) push_slot ^= 1;
+        const size_t off = (size_t) sl * slot_stride;
+        auto &ev_ready   = (sl == 0) ? ready_ev : ready_ev_alt;
+        const bool need_pull_ready = !full_p2p_copy;
 
-        // Phase 1: Pack FP32 -> BF16 on every rank.
+        // A07: Wait for any prior readers of bank `sl` before overwriting d_send_bf16[r] + off or peer recv slots.
+        wait_send_bank_if_needed(sl, st, record_fork_join);
+
+        // Phase 1: Pack FP32 -> BF16 on every rank into local HBM2 bank `sl`.
         for (int r = 0; r < n; ++r) {
             Q4G_CHECK(Q4G(SetDevice)(devices[r]));
             maybe_fail_launch_rank(r);
-            if (!record_fork_join && eager_reads_pending && n > 1) {
-                for (int p = 0; p < n; ++p) {
-                    if (p != r) {
-                        Q4G_CHECK(Q4G(StreamWaitEvent)(st[r], eager_done_ev[p], 0));
-                    }
-                }
-            }
-            launch_pack_bf16(st[r], d_send_bf16[r], rank_in[r], n_floats);
-            if (n > 1) {
-                Q4G_CHECK(Q4G(EventRecord)(ready_ev[r], st[r]));
+            launch_pack_bf16(st[r], d_send_bf16[r] + off, rank_in[r], n_floats);
+            if (n > 1 && need_pull_ready) {
+                Q4G_CHECK(Q4G(EventRecord)(ev_ready[r], st[r]));
             }
         }
 
-        // Phase 2a: Push on source stream ONLY for pairs positively verified in p2p_copy_matrix[src * n + dst] (N03).
+        // Phase 2a: Posted-write Push on source stream for pairs verified in p2p_copy_matrix[src * n + dst].
         for (int src = 0; src < n; ++src) {
             bool pushed = false;
             for (int dst = 0; dst < n; ++dst) {
@@ -7934,12 +7994,12 @@ struct TpA2aCommunicator::Impl {
                         pushed = true;
                     }
                     if (record_fork_join) {
-                        Q4G_CHECK(Q4G(MemcpyAsync)(d_recv_bf16[dst][src], d_send_bf16[src], bf16_bytes,
+                        Q4G_CHECK(Q4G(MemcpyAsync)(d_recv_bf16[dst][src] + off, d_send_bf16[src] + off, bf16_bytes,
                                                    Q4G(MemcpyDeviceToDevice), st[src]));
                     } else {
                         q4g_peer_note_diag(0, 0, 0, 0, 1, 0, 0);
-                        Q4G_CHECK(Q4G(MemcpyPeerAsync)(d_recv_bf16[dst][src], devices[dst],
-                                                       d_send_bf16[src], devices[src],
+                        Q4G_CHECK(Q4G(MemcpyPeerAsync)(d_recv_bf16[dst][src] + off, devices[dst],
+                                                       d_send_bf16[src] + off, devices[src],
                                                        bf16_bytes, st[src]));
                     }
                 }
@@ -7950,7 +8010,7 @@ struct TpA2aCommunicator::Impl {
         }
 
         // Phase 2b: Pull on dst stream ONLY for pairs not pushed above AND positively verified in
-        // p2p_copy_pull_matrix[dst * n + src] (N03: NEVER authorize A->B on B using push B->A!).
+        // p2p_copy_pull_matrix[dst * n + src].
         for (int dst = 0; dst < n; ++dst) {
             Q4G_CHECK(Q4G(SetDevice)(devices[dst]));
             for (int src = 0; src < n; ++src) {
@@ -7958,14 +8018,14 @@ struct TpA2aCommunicator::Impl {
                 if (p2p_copy_matrix[(size_t) src * (size_t) n + (size_t) dst] != 0u) {
                     Q4G_CHECK(Q4G(StreamWaitEvent)(st[dst], push_done_ev[src], 0));
                 } else if (p2p_copy_pull_matrix[(size_t) dst * (size_t) n + (size_t) src] != 0u) {
-                    Q4G_CHECK(Q4G(StreamWaitEvent)(st[dst], ready_ev[src], 0));
+                    Q4G_CHECK(Q4G(StreamWaitEvent)(st[dst], ev_ready[src], 0));
                     if (record_fork_join) {
-                        Q4G_CHECK(Q4G(MemcpyAsync)(d_recv_bf16[dst][src], d_send_bf16[src], bf16_bytes,
+                        Q4G_CHECK(Q4G(MemcpyAsync)(d_recv_bf16[dst][src] + off, d_send_bf16[src] + off, bf16_bytes,
                                                    Q4G(MemcpyDeviceToDevice), st[dst]));
                     } else {
                         q4g_peer_note_diag(0, 0, 0, 0, 1, 0, 0);
-                        Q4G_CHECK(Q4G(MemcpyPeerAsync)(d_recv_bf16[dst][src], devices[dst],
-                                                       d_send_bf16[src], devices[src],
+                        Q4G_CHECK(Q4G(MemcpyPeerAsync)(d_recv_bf16[dst][src] + off, devices[dst],
+                                                       d_send_bf16[src] + off, devices[src],
                                                        bf16_bytes, st[dst]));
                     }
                 } else {
@@ -7976,31 +8036,28 @@ struct TpA2aCommunicator::Impl {
             }
         }
 
-        // Phase 3: Local symmetric BF16 reduce in fixed 0..N-1 order.
+        // Phase 3: Local symmetric BF16 reduce in fixed 0..N-1 order from local HBM2 bank `sl`.
         for (int r = 0; r < n; ++r) {
             Q4G_CHECK(Q4G(SetDevice)(devices[r]));
             const uint16_t *local_srcs[q4k_tp_max_ranks] = {};
             for (int p = 0; p < n; ++p) {
-                local_srcs[p] = (p == r) ? d_send_bf16[r] : d_recv_bf16[r][p];
+                local_srcs[p] = (p == r) ? (d_send_bf16[r] + off) : (d_recv_bf16[r][p] + off);
             }
             const float *res = rank_residual.empty() ? nullptr : rank_residual[r];
             launch_reduce_bf16(st[r], rank_out[r], res, local_srcs, n, n_floats);
             if (record_fork_join && r > 0) {
                 Q4G_CHECK(Q4G(EventRecord)(done_ev[r], st[r]));
-            } else if (!record_fork_join && n > 1) {
-                Q4G_CHECK(Q4G(EventRecord)(eager_done_ev[r], st[r]));
             }
         }
-        record_send_bank_done(0, st, record_fork_join);
+        record_send_bank_done(sl, st, record_fork_join);
 
         if (record_fork_join && n > 1) {
             Q4G_CHECK(Q4G(SetDevice)(devices[0]));
             for (int r = 1; r < n; ++r) {
                 Q4G_CHECK(Q4G(StreamWaitEvent)(st[0], done_ev[r], 0));
             }
-        } else if (!record_fork_join && n > 1) {
-            eager_reads_pending = true;
         }
+        eager_reads_pending = false;
     }
 
     LastCallInfo run_host_summer_bf16(const std::vector<const float *> &rank_in,
@@ -8027,6 +8084,7 @@ struct TpA2aCommunicator::Impl {
             }
         };
 
+        p2p_copy_fast_streak = 0u;
         // A07: Host summer packs into bank 0 (d_send_bf16[r]); wait for any prior remote readers of bank 0 first!
         wait_send_bank_if_needed(0, streams.data(), false);
 
@@ -8066,7 +8124,7 @@ struct TpA2aCommunicator::Impl {
 #if !defined(Q4_GPU_EMU) || (Q4_EMU_WARP >= 32)
         // H42c2b / R41 / R46: Compact Q8_0 544B-superblock multi-stripe full-duplex pipelining with staged unpack,
         // empty-final-stripe safety, and explicit needs_refill latch BEFORE aliased final publication!
-        if (n_floats >= stripe_min && (n_floats & 511u) == 0u && q4g_tp_large_q8_enabled(n) &&
+        if (n_floats >= stripe_min && (n_floats & 511u) == 0u && q4g_tp_large_q8_enabled(n, is_multi_numa) &&
             !h2d_streams.empty() && h2d_streams[0] != nullptr && !d_h2d_bf16.empty() && d_h2d_bf16[0] != nullptr &&
             !d_unpack_stage.empty() && d_unpack_stage[0] != nullptr) {
             if (n > 1 && !rank_pool.active_for(n)) {
@@ -8573,12 +8631,14 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
             impl_->p2p_copy_pull_matrix[(size_t) i * (size_t) n + (size_t) i] = 1u;
             impl_->p2p_d2d_pull_matrix[(size_t) i * (size_t) n + (size_t) i]  = 1u;
         }
+        bool any_atomic_probe_failed = false;
         if (!skip_mesh_discovery && n > 1) {
             bool consistent = false;
             for (int attempt = 0; attempt < 3 && !consistent; ++attempt) {
                 const uint64_t scan_gen     = q4g_peer_context_generation();
                 bool           epoch_bumped = false;
                 bool           fp2p = true, fcopy = true, fd2dpull = true, fsig = true, fstore = true;
+                bool           fatom_failed = false;
                 std::fill(impl_->p2p_matrix.begin(), impl_->p2p_matrix.end(), 0u);
                 std::fill(impl_->p2p_sig_matrix.begin(), impl_->p2p_sig_matrix.end(), 0u);
                 std::fill(impl_->p2p_copy_matrix.begin(), impl_->p2p_copy_matrix.end(), 0u);
@@ -8612,6 +8672,9 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
                             impl_->p2p_sig_matrix[(size_t) i * (size_t) n + (size_t) j] = 1u;
                         } else {
                             fsig = false;
+                            if (ec.can_access_peer && ec.native_atomic_supported) {
+                                fatom_failed = true;
+                            }
                         }
                         if (!(ec.can_access_peer && ec.host_vis_ok && ec.ordered_store_ok)) {
                             fstore = false;
@@ -8638,7 +8701,9 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
                     impl_->full_p2p_d2d_pull  = fd2dpull;
                     impl_->all_ordered_sig    = fsig && fp2p;
                     impl_->all_ordered_store  = fstore && fp2p;
-                    impl_->use_non_atomic_2pc = impl_->all_ordered_store && !impl_->all_ordered_sig;
+                    // #1890: Never run non-atomic 2PC cross-BAR1 spin barriers on NativeAtomicSupported == 0 links.
+                    impl_->use_non_atomic_2pc = false;
+                    any_atomic_probe_failed   = fatom_failed;
                     consistent                = true;
                 }
             }
@@ -8683,22 +8748,40 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
             }
         }
 
-        // 2. Choose active execution mode (B01 / N03).
+        // 2. Choose active execution mode (B01 / N03 / #1890).
+        // Require full_p2p && all_ordered_sig (NativeAtomicSupported == 1) for P2pA2aDirect;
+        // on non-atomic PCIe / consumer PCH links (Access == 1, NativeAtomic == 0), select
+        // pure posted-write DMA P2pA2aCopy with zero cross-BAR1 reads, atomics, or host-mapped spins.
         if (impl_->peer_disabled && n > 1) {
             impl_->active = AllReduceMode::HostSummerBf16;
         } else if (mode == AllReduceMode::Auto) {
-            impl_->active = (n == 1 || impl_->full_p2p) ? AllReduceMode::P2pA2aDirect : AllReduceMode::HostSummerBf16;
+            if (n == 1 || (impl_->full_p2p && impl_->all_ordered_sig)) {
+                impl_->active = AllReduceMode::P2pA2aDirect;
+            } else if (copy_mode_viable && !any_atomic_probe_failed) {
+                impl_->active = AllReduceMode::P2pA2aCopy;
+            } else {
+                impl_->active = AllReduceMode::HostSummerBf16;
+            }
         } else if (mode == AllReduceMode::P2pA2aDirect) {
-            impl_->active = (n == 1 || impl_->full_p2p) ? AllReduceMode::P2pA2aDirect : AllReduceMode::HostSummerBf16;
+            if (n == 1 || (impl_->full_p2p && impl_->all_ordered_sig)) {
+                impl_->active = AllReduceMode::P2pA2aDirect;
+            } else if (copy_mode_viable && !any_atomic_probe_failed) {
+                impl_->active = AllReduceMode::P2pA2aCopy;
+            } else {
+                impl_->active = AllReduceMode::HostSummerBf16;
+            }
         } else if (mode == AllReduceMode::P2pA2aCopy) {
             impl_->active = copy_mode_viable ? AllReduceMode::P2pA2aCopy : AllReduceMode::HostSummerBf16;
         } else {
             impl_->active = mode;
         }
 
-        // 3. A04: Allocate unified host-mapped fault records & device-local HBM single-winner flags FIRST
-        // so EVERY device spin-wait path (device_sync, fast_1k, graph_barrier) can gate strictly on all_fault_ready.
-        {
+        // 3. A04 / #1890: Allocate host-mapped fault records & device-local HBM single-winner flags
+        // STRICTLY when P2pA2aDirect with verified native-atomic links is active. Never map host memory
+        // into GPUs when MAYA_Q4_GPU_PEER=0 (HostSummerBf16) or on non-atomic PCIe/PCH links (P2pA2aCopy).
+        const bool want_spin_fault_records =
+            (impl_->active == AllReduceMode::P2pA2aDirect && impl_->full_p2p && impl_->all_ordered_sig && n > 1);
+        if (want_spin_fault_records) {
             const size_t fault_tot_b = (size_t) n * (size_t) q4k_tp_fault_words * sizeof(uint32_t);
             Q4G_CHECK(Q4G(SetDevice)(impl_->devices[0]));
             void * hf_raw = nullptr;
@@ -8741,9 +8824,8 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
             }
         }
 
-        // B04 + P6-HF1: Verify system-scope coherent spin-wait capability on every participating device
-        // (supports both native-atomic links and Access=1, NativeAtomic=0 links using single-writer 2PC).
-        bool all_spin_hw_ok = impl_->all_fault_ready && (impl_->all_ordered_sig || impl_->all_ordered_store);
+        // B04 / #1890: Require native-atomic link support (all_ordered_sig) for every spin-wait path.
+        bool all_spin_hw_ok = impl_->all_fault_ready && impl_->all_ordered_sig;
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (all_spin_hw_ok) {
             for (int r = 0; r < n; ++r) {
@@ -8763,9 +8845,10 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
         (void) all_spin_hw_ok;
 
         // 4. Create non-blocking per-rank streams, timing-disabled events, and pre-allocated staging buffers.
-        // R50: Double-buffer d_send_bf16 on P2pA2aDirect for n >= 1 (including 1-rank unordered stream reductions!).
+        // Double-buffer d_send_bf16 and d_recv_bf16 on BOTH P2pA2aDirect and P2pA2aCopy to overlap back-to-back ARs.
         const size_t bf16_bytes      = impl_->slot_stride * sizeof(uint16_t);
-        const bool   double_buf_push = (impl_->active == AllReduceMode::P2pA2aDirect);
+        const bool   double_buf_push =
+            (impl_->active == AllReduceMode::P2pA2aDirect || impl_->active == AllReduceMode::P2pA2aCopy);
         const size_t send_bytes      = double_buf_push ? (2u * bf16_bytes) : bf16_bytes;
         // Widen reduce-scatter chunk ceiling division to size_t (zero 32-bit overflow!).
         const size_t rs_per_rank     = (n > 1) ? (((max_floats - 1u) / (size_t) n) + 1u) : 0u;
@@ -8907,8 +8990,8 @@ TpA2aCommunicator::TpA2aCommunicator(std::vector<int> device_ids,
 
         const bool want_host_summer =
             (impl_->active == AllReduceMode::HostSummerBf16) ||
-            (impl_->active == AllReduceMode::P2pA2aDirect && n > 1 && impl_->is_multi_numa &&
-             max_floats >= 65536u && q4g_tp_large_dma_enabled((int) n));
+            ((impl_->active == AllReduceMode::P2pA2aDirect || impl_->active == AllReduceMode::P2pA2aCopy) &&
+             n > 1 && impl_->is_multi_numa && max_floats >= 65536u && q4g_tp_large_dma_enabled((int) n));
         if (want_host_summer) {
             const int n0 = uniq_numa.empty() ? -1 : uniq_numa[0];
             const int n1 = (uniq_numa.size() >= 2u) ? uniq_numa[1] : -1;
@@ -9272,7 +9355,7 @@ DeferredCreditToken all_reduce_submit_locked(ImplT & impl,
                 lc = impl.run_host_summer_bf16(rank_in, rank_out, n_floats, rank_residual, &latched_aliased_refill);
             } else if (impl.should_use_p2p_rs_ag(n_floats, !rank_residual.empty())) {
                 impl.enqueue_p2p_rs_ag(rank_in, rank_out, n_floats);
-                const uint64_t wb = 3u * (n - 1u) * bf16_bytes;
+                const uint64_t wb = 2u * (n - 1u) * bf16_bytes;
                 lc.algo            = ExecutedAlgo::P2pRsAg;
                 lc.wire_fmt        = WireFormat::Bf16;
                 lc.wire_bytes      = wb;
@@ -9296,17 +9379,33 @@ DeferredCreditToken all_reduce_submit_locked(ImplT & impl,
                 lc.has_residual    = !rank_residual.empty();
             }
         } else if (impl.active == AllReduceMode::P2pA2aCopy) {
-            impl.enqueue_p2p_copy(rank_in, rank_out, n_floats, rank_residual, false);
-            const uint64_t wb = (n > 1u) ? (n * (n - 1u) * bf16_bytes) : 0u;
-            lc.algo            = ExecutedAlgo::P2pCopy;
-            lc.wire_fmt        = WireFormat::Bf16;
-            lc.wire_bytes      = wb;
-            lc.peer_wire_bytes = wb;
-            lc.n_floats        = n_floats;
-            lc.generation      = impl.alloc_gen.load(std::memory_order_acquire);
-            lc.n_ranks         = (uint32_t) n;
-            lc.used_host_path  = false;
-            lc.has_residual    = !rank_residual.empty();
+            if (impl.should_use_multi_numa_host_summer(n_floats)) {
+                lc = impl.run_host_summer_bf16(rank_in, rank_out, n_floats, rank_residual, &latched_aliased_refill);
+            } else if (impl.should_use_p2p_rs_ag(n_floats, !rank_residual.empty())) {
+                impl.enqueue_p2p_rs_ag(rank_in, rank_out, n_floats);
+                const uint64_t wb = 2u * (n - 1u) * bf16_bytes;
+                lc.algo            = ExecutedAlgo::P2pRsAg;
+                lc.wire_fmt        = WireFormat::Bf16;
+                lc.wire_bytes      = wb;
+                lc.peer_wire_bytes = wb;
+                lc.n_floats        = n_floats;
+                lc.generation      = impl.alloc_gen.load(std::memory_order_acquire);
+                lc.n_ranks         = (uint32_t) n;
+                lc.used_host_path  = false;
+                lc.has_residual    = false;
+            } else {
+                impl.enqueue_p2p_copy(rank_in, rank_out, n_floats, rank_residual, false);
+                const uint64_t wb = (n > 1u) ? (n * (n - 1u) * bf16_bytes) : 0u;
+                lc.algo            = ExecutedAlgo::P2pCopy;
+                lc.wire_fmt        = WireFormat::Bf16;
+                lc.wire_bytes      = wb;
+                lc.peer_wire_bytes = wb;
+                lc.n_floats        = n_floats;
+                lc.generation      = impl.alloc_gen.load(std::memory_order_acquire);
+                lc.n_ranks         = (uint32_t) n;
+                lc.used_host_path  = false;
+                lc.has_residual    = !rank_residual.empty();
+            }
         } else {
             lc = impl.run_host_summer_bf16(rank_in, rank_out, n_floats, rank_residual, &latched_aliased_refill);
         }
@@ -9557,6 +9656,132 @@ bool try_all_reduce_fast_1k_impl(ImplT & impl,
         impl.needs_refill_latched.load(std::memory_order_acquire) || impl.canary_unretired) {
         throw std::runtime_error(std::string("TpA2aCommunicator::") + where + ": communicator is faulted or quarantined");
     }
+    // #1890-safe zero-allocation 2-pass pure-DMA P2pA2aCopy fast path for small decode/verify payloads:
+    // Uses ONLY cudaMemcpyPeerAsync posted writes + push_done_ev + local BF16 reduce directly on rank_streams,
+    // eliminating per-AR std::vector allocations, DeferredCreditToken churn, and half of cudaSetDevice calls.
+    if (!fp32_wire && impl.active == AllReduceMode::P2pA2aCopy && impl.full_p2p_copy &&
+        rank_streams && rank_in && rank_out && n_floats > 0u && n_floats <= 16384u && n_floats <= impl.max_floats &&
+        impl.devices.size() > 1u && impl.test_fail_launch_rank < 0 && !impl.test_fail_replay_bank_record) {
+        const int n = (int) impl.devices.size();
+        for (int r = 0; r < n; ++r) {
+            if (rank_in[r] == nullptr || rank_out[r] == nullptr) {
+                {
+                    std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+                    impl.last_call = LastCallInfo{};
+                }
+                throw std::invalid_argument(std::string("TpA2aCommunicator::") + where +
+                                            ": null rank_in or rank_out pointer");
+            }
+        }
+        q4g_stream_t st[q4k_tp_max_ranks] = {};
+        bool same_streams = (impl.p2p_copy_fast_streak > 0u);
+        for (int r = 0; r < n; ++r) {
+            st[r] = static_cast<q4g_stream_t>(rank_streams[r]);
+#if !defined(Q4_GPU_CUDA) || defined(Q4_GPU_EMU)
+            Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) r]));
+#else
+            if (reinterpret_cast<uintptr_t>(st[r]) <= 2u) {
+                Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) r]));
+            }
+#endif
+            if (q4g_tp_stream_is_capturing_checked(st[r])) {
+                impl.p2p_copy_fast_streak = 0u;
+                return false;
+            }
+            if (same_streams && impl.p2p_copy_fast_streams[r] != st[r]) {
+                same_streams = false;
+            }
+        }
+        if (!same_streams) {
+            impl.p2p_copy_fast_streak = 0u;
+            for (int r = 0; r < n; ++r) {
+                impl.p2p_copy_fast_streams[r] = st[r];
+                impl.record_touched_stream(r, st[r]);
+            }
+        }
+        q4g_peer_admission_lease peer_lease = q4g_peer_acquire_admission_lease(impl.mesh_ctx_gen);
+        if (!peer_lease.ok()) {
+            impl.quarantined.store(true, std::memory_order_release);
+            impl.invalidate_all_graphs();
+            throw std::runtime_error(std::string("TpA2aCommunicator::") + where +
+                                     ": peer context generation invalidated");
+        }
+        const int    sl         = impl.push_slot;
+        impl.push_slot         ^= 1;
+        const size_t off        = (size_t) sl * impl.slot_stride;
+        const size_t bf16_bytes = n_floats * sizeof(uint16_t);
+        const int    next_ev    = impl.send_bank_active_set[sl] ^ 1;
+        try {
+            // While establishing the alternating 2-bank all-to-all causal DAG barrier, wait any prior bank readers.
+            if (impl.p2p_copy_fast_streak < 2u) {
+                impl.wait_send_bank_if_needed(sl, st, false);
+            }
+            // Pass 1: per-rank pack BF16 + posted-write cudaMemcpyPeerAsync push to all peers + EventRecord.
+            for (int src = 0; src < n; ++src) {
+                Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) src]));
+                launch_pack_bf16(st[src], impl.d_send_bf16[(size_t) src] + off, rank_in[src], n_floats);
+                for (int dst = 0; dst < n; ++dst) {
+                    if (dst == src) continue;
+                    q4g_peer_note_diag(0, 0, 0, 0, 1, 0, 0);
+                    Q4G_CHECK(Q4G(MemcpyPeerAsync)(impl.d_recv_bf16[(size_t) dst][(size_t) src] + off,
+                                                   impl.devices[(size_t) dst],
+                                                   impl.d_send_bf16[(size_t) src] + off,
+                                                   impl.devices[(size_t) src], bf16_bytes, st[src]));
+                }
+                Q4G_CHECK(Q4G(EventRecord)(impl.push_done_ev[(size_t) src], st[src]));
+            }
+            // Pass 2: per-rank wait on peer push_done_ev + local BF16 reduce + bank done EventRecord (A07).
+            for (int r = 0; r < n; ++r) {
+                Q4G_CHECK(Q4G(SetDevice)(impl.devices[(size_t) r]));
+                for (int src = 0; src < n; ++src) {
+                    if (src == r) continue;
+                    Q4G_CHECK(Q4G(StreamWaitEvent)(st[r], impl.push_done_ev[(size_t) src], 0));
+                }
+                const uint16_t * local_srcs[q4k_tp_max_ranks] = {};
+                for (int p = 0; p < n; ++p) {
+                    local_srcs[p] = (p == r) ? (impl.d_send_bf16[(size_t) r] + off)
+                                             : (impl.d_recv_bf16[(size_t) r][(size_t) p] + off);
+                }
+                const float * res = rank_residual ? rank_residual[r] : nullptr;
+                launch_reduce_bf16(st[r], rank_out[r], res, local_srcs, n, n_floats);
+                if (impl.send_bank_done_ev[sl][next_ev][(size_t) r] != nullptr) {
+                    Q4G_CHECK(Q4G(EventRecord)(impl.send_bank_done_ev[sl][next_ev][(size_t) r], st[r]));
+                }
+            }
+            impl.send_bank_active_set[sl] = next_ev;
+            impl.send_bank_pending[sl]    = true;
+            impl.eager_reads_pending      = false;
+            if (impl.p2p_copy_fast_streak < 2u) ++impl.p2p_copy_fast_streak;
+        } catch (...) {
+            impl.p2p_copy_fast_streak = 0u;
+            peer_lease.release();
+            (void) impl.abort_group_locked(true);
+            throw;
+        }
+        const uint64_t wb = (uint64_t) n * (uint64_t) (n - 1) * (uint64_t) bf16_bytes;
+        LastCallInfo   lc{};
+        lc.algo            = ExecutedAlgo::P2pCopy;
+        lc.wire_fmt        = WireFormat::Bf16;
+        lc.wire_bytes      = wb;
+        lc.peer_wire_bytes = wb;
+        lc.n_floats        = n_floats;
+        lc.generation      = impl.alloc_gen.load(std::memory_order_acquire);
+        lc.n_ranks         = (uint32_t) n;
+        lc.used_host_path  = false;
+        lc.has_residual    = (rank_residual != nullptr);
+        {
+            std::lock_guard<std::mutex> alk(impl.rank_agree_mu);
+            impl.stats.p2p_copy_calls++;
+            impl.stats.peer_wire_bytes     += wb;
+            impl.stats.calls++;
+            impl.stats.logical_collectives++;
+            impl.stats.rank_submissions    += (uint64_t) n;
+            impl.stats.wire_bytes          += wb;
+            impl.last_call                  = lc;
+        }
+        return true;
+    }
+
     const size_t max_fast_floats = fp32_wire ? kFast1kFp32MaxFloats : kFast1kMaxFloats;
     if (!impl.all_fault_ready || !impl.fast_1k_enabled || !rank_streams || !rank_in || !rank_out ||
         n_floats == 0u || n_floats > max_fast_floats || n_floats > impl.max_floats) {
@@ -12025,6 +12250,7 @@ void TpA2aCommunicator::set_fast_1k_timeout_ticks(uint64_t ticks) {
 
 void TpA2aCommunicator::sync_all() {
     std::unique_lock<q4g_rw_mutex> slk(impl_->submit_mu);
+    impl_->p2p_copy_fast_streak = 0u;
     if (impl_->active_group_gen != 0u) {
         throw std::runtime_error("TpA2aCommunicator::sync_all: cannot interpose while rank group lease is active");
     }
@@ -12647,7 +12873,18 @@ void TpA2aCommunicator::set_test_force_multi_numa(bool enable) {
 }
 
 void TpA2aCommunicator::set_test_inject_fault(uint32_t rank, uint32_t peer, uint32_t block, uint32_t algo_id) {
-    if (!impl_ || impl_->h_fault == nullptr) return;
+    if (!impl_) return;
+    if (impl_->h_fault == nullptr) {
+        impl_->sw_fault_words[1] = 42u;
+        impl_->sw_fault_words[2] = rank;
+        impl_->sw_fault_words[3] = peer;
+        impl_->sw_fault_words[4] = block;
+        impl_->sw_fault_words[5] = 0u;
+        impl_->sw_fault_words[6] = algo_id;
+        impl_->sw_fault_words[7] = q4k_tp_fault_timeout;
+        impl_->sw_fault_flag.store(1u, std::memory_order_release);
+        return;
+    }
     // Allow concurrent fault injection during active rank polls without blocking on submit_mu.
     const uint32_t r = (rank < (uint32_t) impl_->devices.size()) ? rank : 0u;
     uint32_t *     f = impl_->h_fault + (size_t) r * (size_t) q4k_tp_fault_words;

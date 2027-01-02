@@ -1419,17 +1419,324 @@ class ServeConfig:
     instance_token: str | None = None
     release_key: str | None = None
     active_config_file: str | None = None
-    maya_version: str = "2.0.4"
+    maya_version: str = "2.0.5"
     require_control_session: bool = True
     session_ttl_s: float = 3600.0
     slot_timeout: float = 120.0
     first_progress_timeout: float = 600.0
+    model_name: str | None = None
+    api_aliases: Sequence[str] = ()
+    accept_any_model_name: bool = False
+    allowed_hosts: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         if not str(self.maya_version or "").strip():
             from .. import __version__ as _app_ver
 
-            self.maya_version = str(_app_ver or "2.0.4").strip() or "2.0.4"
+            self.maya_version = str(_app_ver or "2.0.5").strip() or "2.0.5"
+        self.api_aliases = _normalize_model_alias_list(self.api_aliases)
+        self.allowed_hosts = _normalize_allowed_hosts(self.allowed_hosts)
+        if self.model_name is not None:
+            self.model_name = _sanitize_model_alias(self.model_name)
+        self.accept_any_model_name = bool(self.accept_any_model_name)
+
+
+# Standard v1.2.48 served model slugs mapped to canonical v2 family IDs.
+_V1_MODEL_SLUG_MAP: Mapping[str, str] = {
+    # ds4 (DeepSeek-V4.1-Flash)
+    "deepseek-v4.1-flash": "ds4",
+    "deepseek-v4.1-flash-1214": "ds4",
+    "deepseek-v4.1-flash-1017": "ds4",
+    "deepseek-v4.1": "ds4",
+    "deepseek-v4": "ds4",
+    "ds4-flash": "ds4",
+    "ds4-1214": "ds4",
+    "ds4-1017": "ds4",
+    # qwen4moe (Qwen4-35B-A3B)
+    "qwen4-35b-a3b": "qwen4moe",
+    "qwen4-35b": "qwen4moe",
+    "qwen4-moe": "qwen4moe",
+    "qwen4": "qwen4moe",
+    "qwen-4-35b-a3b": "qwen4moe",
+    "qwen4-35b-a3b-moe": "qwen4moe",
+    # glm53 (GLM-5.3-Flash; intentionally excludes retired 744B)
+    "glm-5.3-flash": "glm53",
+    "glm5.3-flash": "glm53",
+    "glm53-flash": "glm53",
+    "maya-glm53": "glm53",
+    # hy4 (Hy4-Flash / Hy4.1-Flash)
+    "hy4-flash": "hy4",
+    "hy4.1-flash": "hy4",
+    "hy41-flash": "hy4",
+    "hy41": "hy4",
+    "hy-4-flash": "hy4",
+    "hy-4.1-flash": "hy4",
+    "hy-v4-flash": "hy4",
+    "hy-v4.1-flash": "hy4",
+    # ik2 (Inkling 2 Mini; intentionally excludes retired Small)
+    "inkling-2-mini": "ik2",
+    "inkling2-mini": "ik2",
+    "ik2-mini": "ik2",
+    # nemochonk (Mistral 5 Nano)
+    "mistral-5-nano": "nemochonk",
+    "mistral-5": "nemochonk",
+    "mistral-5-nano-95b": "nemochonk",
+    "nemochonk-nano": "nemochonk",
+    "nemochonk-95b": "nemochonk",
+    "nc-nano": "nemochonk",
+}
+
+_PRIVATE_LAN_HOST_SUFFIXES: tuple[str, ...] = (
+    ".local",
+    ".lan",
+    ".home.arpa",
+    ".internal",
+    ".localdomain",
+    ".localhost",
+)
+_MAX_MODEL_ALIAS_LEN = 256
+_MAX_MODEL_ALIASES = 64
+
+
+def _sanitize_model_alias(raw: Any) -> str | None:
+    """Validate and normalize a single OpenAI model name or alias."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or len(s) > _MAX_MODEL_ALIAS_LEN:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+        return None
+    return s
+
+
+def _normalize_model_alias_list(raw: Any) -> tuple[str, ...]:
+    """Normalize a string or sequence of model aliases with case-insensitive deduplication."""
+    if raw is None:
+        return ()
+    items: list[Any]
+    if isinstance(raw, str):
+        items = [seg for seg in raw.split(",")]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = list(raw)
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        clean = _sanitize_model_alias(item)
+        if clean is None:
+            continue
+        low = clean.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(clean)
+        if len(out) >= _MAX_MODEL_ALIASES:
+            break
+    return tuple(out)
+
+
+def _slugify_model_display(raw: str) -> str:
+    """Convert a display name or filename stem into a lowercase hyphenated slug."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    slug = re.sub(r"[^a-z0-9.+-]+", "-", s)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    return slug
+
+
+def _extract_cli_model_name(argv: Sequence[Any] | None) -> str | None:
+    """Extract a v1.2.48 ``--model-name`` value from an argument list when present."""
+    if not argv or isinstance(argv, (str, bytes, bytearray)):
+        return None
+    items = [str(tok) for tok in argv]
+    found: str | None = None
+    idx = 0
+    while idx < len(items):
+        tok = items[idx]
+        if tok == "--model-name" and idx + 1 < len(items):
+            cand = _sanitize_model_alias(items[idx + 1])
+            if cand is not None:
+                found = cand
+            idx += 2
+            continue
+        if tok.startswith("--model-name="):
+            cand = _sanitize_model_alias(tok.split("=", 1)[1])
+            if cand is not None:
+                found = cand
+        idx += 1
+    return found
+
+
+def _canonicalize_model_request_slug(raw: str) -> str | None:
+    """Resolve a requested model ID or v1.2.48 slug to a canonical family ID when known."""
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return None
+    hyphened = re.sub(r"[\s_]+", "-", cleaned)
+    underscored = hyphened.replace("-", "_")
+    dotted = hyphened.replace("_", ".")
+    for cand in (cleaned, hyphened, underscored, dotted):
+        if cand in _V1_MODEL_SLUG_MAP:
+            return _V1_MODEL_SLUG_MAP[cand]
+        if cand in registry.MODEL_ALIAS_MAP:
+            return registry.MODEL_ALIAS_MAP[cand]
+    return None
+
+
+def _parse_valid_host_authority(raw: str) -> tuple[str, str, int | None] | None:
+    """Strictly validate an HTTP Host authority and return ``(kind, normalized_host, port)`` or None."""
+    if not isinstance(raw, str):
+        return None
+    if not raw or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw):
+        return None
+    if any(bad in raw for bad in ("@", "/", "\\", "?", "#", ";", "%")):
+        return None
+    if raw.startswith("["):
+        close_idx = raw.find("]")
+        if close_idx <= 1:
+            return None
+        ip_part = raw[1:close_idx]
+        rest = raw[close_idx + 1:]
+        port_val: int | None = None
+        if rest == "":
+            pass
+        elif rest.startswith(":"):
+            port_str = rest[1:]
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not (1 <= int(port_str) <= 65535):
+                return None
+            port_val = int(port_str)
+        else:
+            return None
+        try:
+            v6 = ipaddress.IPv6Address(ip_part)
+        except ValueError:
+            return None
+        if v6.is_unspecified or v6.is_multicast:
+            return None
+        return ("ipv6", str(v6), port_val)
+
+    if "[" in raw or "]" in raw:
+        return None
+    port_val = None
+    if ":" in raw:
+        if raw.count(":") != 1:
+            return None
+        host_part, port_str = raw.split(":", 1)
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not (1 <= int(port_str) <= 65535):
+            return None
+        port_val = int(port_str)
+    else:
+        host_part = raw
+
+    host_low = host_part.lower()
+    if not host_low or len(host_low) > 253:
+        return None
+    try:
+        v4 = ipaddress.IPv4Address(host_low)
+        if v4.is_unspecified or v4.is_multicast:
+            return None
+        return ("ipv4", str(v4), port_val)
+    except ValueError:
+        pass
+    if host_low.startswith(".") or host_low.endswith("."):
+        return None
+    labels = host_low.split(".")
+    for lbl in labels:
+        if not (1 <= len(lbl) <= 63):
+            return None
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lbl):
+            return None
+    if labels[-1].isdigit():
+        return None
+    return ("name", host_low, port_val)
+
+
+def _normalize_allowed_hosts(raw: Any) -> tuple[str, ...]:
+    """Normalize configured allowed Host entries (exact host, host:port, [ipv6], *.domain, or *)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [seg for seg in re.split(r"[,;\s]+", raw) if seg]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = list(raw)
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        s = item.strip().lower()
+        if not s:
+            continue
+        if s == "*":
+            entry = "*"
+        elif s.startswith("*."):
+            suffix = s[2:]
+            parsed = _parse_valid_host_authority(suffix)
+            if parsed is None or parsed[0] != "name" or parsed[2] is not None:
+                continue
+            entry = f"*.{parsed[1]}"
+        else:
+            parsed = _parse_valid_host_authority(s)
+            if parsed is None:
+                # Allow bare unbracketed IPv6 literal in config, normalized to bracketed form.
+                try:
+                    v6 = ipaddress.IPv6Address(s)
+                except ValueError:
+                    continue
+                if v6.is_unspecified or v6.is_multicast:
+                    continue
+                entry = f"[{v6}]"
+            else:
+                kind, h_norm, port_v = parsed
+                if kind == "ipv6":
+                    entry = f"[{h_norm}]:{port_v}" if port_v is not None else f"[{h_norm}]"
+                else:
+                    entry = f"{h_norm}:{port_v}" if port_v is not None else h_norm
+        if entry not in seen:
+            seen.add(entry)
+            out.append(entry)
+            if len(out) >= 128:
+                break
+    return tuple(out)
+
+
+def _discover_local_hostnames() -> frozenset[str]:
+    """Collect local machine hostnames using instant non-blocking OS calls only."""
+    names: set[str] = {"localhost"}
+    candidates: list[str] = []
+    with contextlib.suppress(OSError):
+        candidates.append(socket.gethostname())
+    if hasattr(os, "uname"):
+        with contextlib.suppress(OSError):
+            candidates.append(os.uname().nodename)
+    for raw in candidates:
+        h = str(raw or "").strip().rstrip(".").lower()
+        if not h:
+            continue
+        parsed = _parse_valid_host_authority(h)
+        if parsed is not None and parsed[0] == "name" and parsed[2] is None:
+            names.add(parsed[1])
+            if "." in parsed[1]:
+                short = parsed[1].split(".", 1)[0]
+                if short:
+                    names.add(short)
+    return frozenset(names)
+
+
+def _parse_bool_env(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    low = str(raw).strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 @dataclass
@@ -1940,6 +2247,60 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def _allowed_origins(self) -> set[str]:
         return {f"http://{h}" for h in self._allowed_hosts()}
 
+    def _matches_configured_allowed_host(self, kind: str, host_norm: str, port_val: int | None) -> bool:
+        configured = self.server.configured_allowed_hosts()
+        if not configured:
+            return False
+        if "*" in configured:
+            return True
+        if kind == "ipv6":
+            bare = f"[{host_norm}]"
+            full = f"[{host_norm}]:{port_val}" if port_val is not None else bare
+        else:
+            bare = host_norm
+            full = f"{host_norm}:{port_val}" if port_val is not None else bare
+        if full in configured or bare in configured:
+            return True
+        if kind == "name":
+            for entry in configured:
+                if entry.startswith("*.") and host_norm.endswith(entry[1:]):
+                    return True
+        return False
+
+    def _is_valid_lan_or_allowed_host_header(self, *, require_explicit_allowed: bool = False) -> bool:
+        """Validate a trusted LAN/local/configured Host authority on non-loopback binds.
+
+        Loopback binds (127.0.0.1 / ::1 / localhost) always return False here so
+        loopback DNS-rebinding protection remains strictly pinned to the bound
+        authority. On explicit wildcard/LAN binds (0.0.0.0 / :: / LAN IP), allows
+        valid IPv4/[IPv6] literals (including local interface IPs), local machine
+        hostnames, .local mDNS and private LAN suffixes, and explicitly configured
+        allowed_hosts while rejecting arbitrary untrusted public domain names.
+        """
+        if self._is_loopback_bind():
+            return False
+        host_vals = self.headers.get_all("Host") or []
+        if len(host_vals) != 1:
+            return False
+        parsed = _parse_valid_host_authority(host_vals[0])
+        if parsed is None:
+            return False
+        kind, host_norm, port_val = parsed
+        if self._matches_configured_allowed_host(kind, host_norm, port_val):
+            return True
+        if require_explicit_allowed:
+            return False
+        if kind in ("ipv4", "ipv6"):
+            return True
+        if host_norm in self.server._local_hostnames:
+            return True
+        if any(host_norm.endswith(sfx) for sfx in _PRIVATE_LAN_HOST_SUFFIXES):
+            return True
+        cfg_host = str(self.server.config.host or "").strip().lower()
+        if cfg_host and host_norm == cfg_host:
+            return True
+        return False
+
     def _is_valid_host_header(self) -> bool:
         host_vals = self.headers.get_all("Host") or []
         if len(host_vals) != 1:
@@ -1949,9 +2310,11 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return False
         if raw_host in self._allowed_hosts():
             return True
+        if self._is_loopback_bind():
+            return False
         if not self.server.config.api_key and not self.server.config.control_api_key:
-            return self._is_valid_network_service_host_header()
-        return False
+            return self._is_valid_lan_or_allowed_host_header()
+        return self._is_valid_lan_or_allowed_host_header(require_explicit_allowed=True)
 
     def _has_sec_fetch_header(self) -> bool:
         """Return True if ANY non-empty ``Sec-Fetch-*`` browser fetch header is present (P0-2)."""
@@ -1970,76 +2333,20 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def _is_valid_network_service_host_header(self) -> bool:
         """Validate a network service / reverse-proxy Host authority on non-loopback (0.0.0.0 / :: / LAN) binds.
 
-        Strictly validates syntax (no CR/LF, control bytes, whitespace, userinfo,
-        path/query/fragment, duplicate Host headers, unspecified/multicast IPs, or
-        malformed IP/hostname) while allowing either no ``:port`` or any valid TCP
-        port ``1..65535`` so reverse proxies (Nginx/Caddy/Traefik/Cloudflare/Tailscale)
-        forwarding port 80/443 or an external port work without rewriting ``Host``.
+        When no API key gate is configured, restricts accepted Host headers to
+        trusted LAN/local/configured authorities (rejecting arbitrary public
+        domains to prevent DNS rebinding). When an API key gate is active on a
+        non-browser service request, validates strict Host authority syntax so
+        authenticated reverse-proxied API clients continue to work.
         """
         if self._is_loopback_bind():
             return False
+        if not self.server.config.api_key and not self.server.config.control_api_key:
+            return self._is_valid_lan_or_allowed_host_header()
         host_vals = self.headers.get_all("Host") or []
         if len(host_vals) != 1:
             return False
-        raw = host_vals[0]
-        if not isinstance(raw, str):
-            return False
-        # Reject any leading/trailing/internal whitespace, control chars, CR/LF, or non-ASCII.
-        if not raw or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw):
-            return False
-        if any(bad in raw for bad in ("@", "/", "\\", "?", "#", ";", "%")):
-            return False
-        if raw.startswith("["):
-            close_idx = raw.find("]")
-            if close_idx <= 1:
-                return False
-            ip_part = raw[1:close_idx]
-            rest = raw[close_idx + 1:]
-            if rest == "":
-                pass
-            elif rest.startswith(":"):
-                port_str = rest[1:]
-                if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not (1 <= int(port_str) <= 65535):
-                    return False
-            else:
-                return False
-            try:
-                v6 = ipaddress.IPv6Address(ip_part)
-            except ValueError:
-                return False
-            return not (v6.is_unspecified or v6.is_multicast)
-
-        if "[" in raw or "]" in raw:
-            return False
-        if ":" in raw:
-            if raw.count(":") != 1:
-                return False
-            host_part, port_str = raw.split(":", 1)
-            if not re.fullmatch(r"[1-9][0-9]{0,4}", port_str) or not (1 <= int(port_str) <= 65535):
-                return False
-        else:
-            host_part = raw
-
-        host_low = host_part.lower()
-        if not host_low or len(host_low) > 253:
-            return False
-        try:
-            v4 = ipaddress.IPv4Address(host_low)
-            return not (v4.is_unspecified or v4.is_multicast)
-        except ValueError:
-            pass
-        if host_low.startswith(".") or host_low.endswith("."):
-            return False
-        labels = host_low.split(".")
-        for lbl in labels:
-            if not (1 <= len(lbl) <= 63):
-                return False
-            if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", lbl):
-                return False
-        # Reject purely numeric final labels (e.g. malformed IPv4 literals like 999.999.999.999).
-        if labels[-1].isdigit():
-            return False
-        return True
+        return _parse_valid_host_authority(host_vals[0]) is not None
 
     def _is_network_service_request(self) -> bool:
         """Return True ONLY for non-browser, non-session requests using a validated wildcard service Host."""
@@ -2225,7 +2532,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         if "vram headroom" in raw:
             return ("engine_refusal", "out of VRAM headroom during KV cache growth; reduce --max-context or --parallel")
         if "vram" in raw or "out of memory" in raw or "oom" in raw:
-            return ("engine_refusal", "insufficient VRAM budget; reduce --max-context, lower --parallel, or enable --kv q8_0")
+            return ("engine_refusal", "insufficient VRAM budget; reduce --max-context, lower --parallel, or enable --kv q8")
         if "context" in raw or "prompt exceeds" in raw or "too long" in raw or "n_ctx" in raw:
             max_ctx = getattr(self.server.engine, "max_context", None)
             if isinstance(max_ctx, int) and max_ctx > 0:
@@ -2335,7 +2642,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         close = self._client_wants_close()
         self.close_connection = close
-        if not (self._is_valid_host_header() or self._is_valid_network_service_host_header()):
+        if not (self._is_valid_host_header() or self._is_valid_lan_or_allowed_host_header()):
             self._send_openai_error(403, "invalid Host header", "forbidden")
             return
         raw_host = (self.headers.get("Host") or "").strip().lower()
@@ -2363,10 +2670,17 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        is_web_ui_path = (
+            path in ("/", "/index.html", "/web", "/web/")
+            or path.startswith("/web/")
+            or path.startswith("/fonts/")
+        )
         local_host_ok = self._is_valid_host_header()
         network_host_ok = False
         if not local_host_ok:
-            if path in ("/health", "/v1/models", "/v1/maya/stream") and self._is_network_service_request():
+            if is_web_ui_path and self._is_valid_lan_or_allowed_host_header():
+                local_host_ok = True
+            elif path in ("/health", "/v1/models", "/v1/maya/stream") and self._is_network_service_request():
                 network_host_ok = True
             else:
                 self._send_openai_error(403, "invalid Host header", "forbidden")
@@ -2939,19 +3253,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
         """Read allowlisted preview-frame asset safely without symlinks."""
         if name not in _PREVIEW_FRAME_ASSETS:
             return None
-        data = self._read_inventory_asset(name)
-        if data is not None:
-            return data
-        web_dir = self.server.web_dir
-        if web_dir is None or _is_reparse_or_symlink(web_dir):
-            return None
-        cand = web_dir.resolve() / name
-        if _is_reparse_or_symlink(cand) or not cand.is_file():
-            return None
-        try:
-            return cand.read_bytes()
-        except OSError:
-            return None
+        return self._read_inventory_asset(name)
 
     def _handle_web_asset(self, name: str) -> None:
         web_dir = self.server.web_dir
@@ -5914,7 +6216,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
 
         cfg = self.server.config
-        model = snapshot[4]
+        model = self.server.resolve_response_model_name(body.get("model"), fallback_model_id=snapshot[4])
         stream = bool(body.get("stream", False))
         raw_input = body.get("input")
         messages: list[dict[str, Any]] = []
@@ -6201,7 +6503,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
         snap: dict[str, Any] = {
             "service": "maya",
-            "version": str(self.server.config.maya_version or _app_ver or "2.0.4"),
+            "version": str(self.server.config.maya_version or _app_ver or "2.0.5"),
             "status": "reloading" if reloading else ("ok" if is_ok else str(raw_snap.get("status") or "stopped")),
             "running": running,
             "ui_ready": bool(self.server.ui_ready),
@@ -6268,18 +6570,21 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_models(self) -> None:
         cfg = self.server.config
+        naming = self.server._active_model_naming_state()
+        data = [
+            {
+                "id": mid,
+                "object": "model",
+                "created": cfg.created_ts,
+                "owned_by": "maya-core",
+            }
+            for mid in naming["advertised_ids"]
+        ]
         self._send_json(
             200,
             {
                 "object": "list",
-                "data": [
-                    {
-                        "id": cfg.model_id,
-                        "object": "model",
-                        "created": cfg.created_ts,
-                        "owned_by": "maya-core",
-                    }
-                ],
+                "data": data,
             },
         )
 
@@ -6938,7 +7243,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
 
         cfg = self.server.config
-        model = snapshot[4]
+        model = self.server.resolve_response_model_name(body.get("model"), fallback_model_id=snapshot[4])
         stream = bool(body.get("stream", False))
         stream_opts = body.get("stream_options") if isinstance(body.get("stream_options"), Mapping) else {}
         include_usage = bool(stream_opts.get("include_usage", False))
@@ -8170,7 +8475,7 @@ class MayaRequestHandler(BaseHTTPRequestHandler):
             return
 
         cfg = self.server.config
-        model = snapshot[4]
+        model = self.server.resolve_response_model_name(body.get("model"), fallback_model_id=snapshot[4])
         stream = bool(body.get("stream", False))
 
         shared_defaults = self._get_shared_defaults()
@@ -8606,6 +8911,11 @@ class MayaHTTPServer(ThreadingHTTPServer):
         self.config = config or ServeConfig()
         # Real IPv6 ThreadingHTTPServer support for IPv6 loopback binds (P0-08).
         self.address_family = socket.AF_INET6 if ":" in str(self.config.host or "") else socket.AF_INET
+        self._local_hostnames: frozenset[str] = _discover_local_hostnames()
+        self._server_settings_allowed_hosts: tuple[str, ...] = ()
+        self._server_settings_model_name: str | None = None
+        self._server_settings_api_aliases: tuple[str, ...] = ()
+        self._server_settings_accept_any_model_name: bool | None = None
         self._runtime_lock = threading.RLock()
         self._runtime_generation: int = 0
         self.engine = engine
@@ -8830,6 +9140,12 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 max_context=int(self.effective_context_override() or getattr(self.engine, "max_context", 0) or 0),
                 effective_backend=EngineSupervisor._extract_effective_backend(raw_cmd, None),
             )
+        init_cli_model_name = _extract_cli_model_name(eff_initial_spec.command)
+        self._initial_cli_model_name: tuple[str, str] | None = (
+            (str(eff_initial_spec.model_id or self.config.model_id).strip().lower(), init_cli_model_name)
+            if init_cli_model_name
+            else None
+        )
 
         self.supervisor = EngineSupervisor(
             self.engine,
@@ -9242,17 +9558,33 @@ class MayaHTTPServer(ThreadingHTTPServer):
             self._thinking_budget_default = None
         elif isinstance(tb, int) and tb >= 0:
             self._thinking_budget_default = int(tb)
+        if "allowed_hosts" in data:
+            self._server_settings_allowed_hosts = _normalize_allowed_hosts(data.get("allowed_hosts"))
+        if "model_name" in data:
+            self._server_settings_model_name = _sanitize_model_alias(data.get("model_name"))
+        if "api_aliases" in data:
+            self._server_settings_api_aliases = _normalize_model_alias_list(data.get("api_aliases"))
+        if isinstance(data.get("accept_any_model_name"), bool):
+            self._server_settings_accept_any_model_name = bool(data["accept_any_model_name"])
 
     def _save_server_settings(self) -> None:
         p = self._server_settings_path
         if p is None:
             return
         p.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "context": self._context_override,
             "port": self._port_override,
             "thinking_budget": self._thinking_budget_default,
         }
+        if self._server_settings_allowed_hosts:
+            payload["allowed_hosts"] = list(self._server_settings_allowed_hosts)
+        if self._server_settings_model_name:
+            payload["model_name"] = self._server_settings_model_name
+        if self._server_settings_api_aliases:
+            payload["api_aliases"] = list(self._server_settings_api_aliases)
+        if self._server_settings_accept_any_model_name is not None:
+            payload["accept_any_model_name"] = bool(self._server_settings_accept_any_model_name)
         raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
         tmp_path = Path(tmp_name)
@@ -9449,6 +9781,184 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 engine_info=_capture_engine_info(self.engine),
             )
 
+    def _read_active_raw_config_doc(self, *, active_model_id: str | None = None) -> tuple[str, dict[str, Any]]:
+        """Return ``(active_config_file, merged_config_mapping)`` for the active model without following symlinks."""
+        active_file = ""
+        merged: dict[str, Any] = {}
+        eff_active_id = str(active_model_id if active_model_id is not None else self.config.model_id or "").strip().lower()
+        sup = getattr(self, "supervisor", None)
+        active_spec = getattr(sup, "active_spec", None) if sup is not None else None
+        if active_spec is not None:
+            if getattr(active_spec, "config_file", None):
+                active_file = str(active_spec.config_file)
+            spec_cfg = getattr(active_spec, "config", None)
+            if isinstance(spec_cfg, Mapping):
+                merged.update(spec_cfg)
+        mc = getattr(self, "models_controller", None)
+        if not active_file and mc is not None and getattr(mc, "active_file", None):
+            active_file = str(mc.active_file)
+        if not active_file and self.config.active_config_file:
+            active_file = str(self.config.active_config_file)
+        if active_file and self.config.configs_dir is not None:
+            try:
+                cfg_p = Path(self.config.configs_dir) / Path(active_file).name
+                if cfg_p.is_file() and not _is_reparse_or_symlink(cfg_p):
+                    raw_doc = strict_json_loads(cfg_p.read_bytes())
+                    if isinstance(raw_doc, Mapping):
+                        raw_mid = str(raw_doc.get("model_id") or "").strip().lower()
+                        raw_canon = _canonicalize_model_request_slug(raw_mid) or raw_mid
+                        eff_canon = _canonicalize_model_request_slug(eff_active_id) or eff_active_id
+                        if raw_mid and eff_active_id and raw_mid != eff_active_id and raw_canon != eff_canon:
+                            active_file = ""
+                        else:
+                            # Raw disk JSON preserves top-level fields (model_name, api_aliases,
+                            # accept_any_model_name, allowed_hosts) even if canonical migration omitted them.
+                            disk_merged = dict(raw_doc)
+                            disk_srv = dict(raw_doc.get("server")) if isinstance(raw_doc.get("server"), Mapping) else {}
+                            spec_srv = dict(merged.get("server")) if isinstance(merged.get("server"), Mapping) else {}
+                            disk_merged.update(merged)
+                            if disk_srv or spec_srv:
+                                combined_srv = dict(disk_srv)
+                                combined_srv.update(spec_srv)
+                                disk_merged["server"] = combined_srv
+                            merged = disk_merged
+            except Exception:
+                pass
+        return active_file, merged
+
+    def configured_allowed_hosts(self) -> tuple[str, ...]:
+        """Collect all explicitly configured allowed Host entries from config, settings, and env."""
+        entries: list[str] = []
+        entries.extend(_normalize_allowed_hosts(self.config.allowed_hosts))
+        entries.extend(self._server_settings_allowed_hosts)
+        env_raw = os.environ.get("MAYA_ALLOWED_HOSTS")
+        if env_raw:
+            entries.extend(_normalize_allowed_hosts(env_raw))
+        _, raw_cfg = self._read_active_raw_config_doc()
+        if raw_cfg:
+            if "allowed_hosts" in raw_cfg:
+                entries.extend(_normalize_allowed_hosts(raw_cfg.get("allowed_hosts")))
+            srv_sec = raw_cfg.get("server")
+            if isinstance(srv_sec, Mapping) and "allowed_hosts" in srv_sec:
+                entries.extend(_normalize_allowed_hosts(srv_sec.get("allowed_hosts")))
+        return _normalize_allowed_hosts(entries)
+
+    def _active_model_naming_state(self, *, active_model_id: str | None = None) -> dict[str, Any]:
+        """Resolve advertised OpenAI model IDs and accepted request aliases for the active model (#2539)."""
+        active_id = str(active_model_id if active_model_id is not None else self.config.model_id or "maya-core").strip() or "maya-core"
+        active_file, raw_cfg = self._read_active_raw_config_doc(active_model_id=active_id)
+        srv_sec = raw_cfg.get("server") if isinstance(raw_cfg.get("server"), Mapping) else {}
+
+        sup = getattr(self, "supervisor", None)
+        active_spec = getattr(sup, "active_spec", None) if sup is not None else None
+        spec_cmd = getattr(active_spec, "command", None) if active_spec is not None else None
+
+        init_cli_pair = getattr(self, "_initial_cli_model_name", None)
+        init_cli_name = (
+            init_cli_pair[1]
+            if isinstance(init_cli_pair, tuple) and len(init_cli_pair) == 2 and init_cli_pair[0] == active_id.lower()
+            else None
+        )
+
+        # Priority for primary served model_name: ServeConfig > CLI flag in spec/args > env > active config > server_settings.
+        primary_model_name = (
+            _sanitize_model_alias(self.config.model_name)
+            or _extract_cli_model_name(spec_cmd)
+            or init_cli_name
+            or _extract_cli_model_name(raw_cfg.get("args") if isinstance(raw_cfg.get("args"), Sequence) else None)
+            or _extract_cli_model_name(raw_cfg.get("extra_args") if isinstance(raw_cfg.get("extra_args"), Sequence) else None)
+            or _sanitize_model_alias(os.environ.get("MAYA_MODEL_NAME"))
+            or _sanitize_model_alias(raw_cfg.get("model_name"))
+            or _sanitize_model_alias(srv_sec.get("model_name"))
+            or self._server_settings_model_name
+        )
+
+        # Collect explicit API aliases (surfaced in GET /v1/models and accepted on all inference endpoints).
+        raw_aliases: list[str] = []
+        raw_aliases.extend(_normalize_model_alias_list(self.config.api_aliases))
+        if "api_aliases" in raw_cfg:
+            raw_aliases.extend(_normalize_model_alias_list(raw_cfg.get("api_aliases")))
+        if "api_aliases" in srv_sec:
+            raw_aliases.extend(_normalize_model_alias_list(srv_sec.get("api_aliases")))
+        raw_aliases.extend(self._server_settings_api_aliases)
+        env_aliases = os.environ.get("MAYA_API_ALIASES")
+        if env_aliases:
+            raw_aliases.extend(_normalize_model_alias_list(env_aliases))
+        configured_aliases = _normalize_model_alias_list(raw_aliases)
+
+        # Build GET /v1/models data[] IDs: canonical model_id first, then configured model_name + api_aliases.
+        advertised: list[str] = []
+        adv_seen: set[str] = set()
+        for cand in (active_id, primary_model_name, *configured_aliases):
+            if not cand:
+                continue
+            low = cand.lower()
+            if low in adv_seen:
+                continue
+            adv_seen.add(low)
+            advertised.append(cand)
+
+        # Accepted exact names (case-insensitive): canonical ID, "default", configured model_name & aliases,
+        # active config stem (with and without leading "maya-"), and display_name / name + their slugs.
+        accepted_lower: set[str] = {active_id.lower(), "default"}
+        for item in advertised:
+            accepted_lower.add(item.lower())
+        if primary_model_name:
+            pm_slug = _slugify_model_display(primary_model_name)
+            if pm_slug:
+                accepted_lower.add(pm_slug)
+        if active_file:
+            stem = Path(active_file).stem.strip()
+            if stem:
+                stem_low = stem.lower()
+                accepted_lower.add(stem_low)
+                if stem_low.startswith("maya-") and len(stem_low) > 5:
+                    accepted_lower.add(stem_low[5:])
+                stem_slug = _slugify_model_display(stem)
+                if stem_slug:
+                    accepted_lower.add(stem_slug)
+                    if stem_slug.startswith("maya-") and len(stem_slug) > 5:
+                        accepted_lower.add(stem_slug[5:])
+        for name_key in ("display_name", "name"):
+            raw_disp = raw_cfg.get(name_key) or srv_sec.get(name_key)
+            disp_clean = _sanitize_model_alias(raw_disp)
+            if disp_clean:
+                accepted_lower.add(disp_clean.lower())
+                disp_slug = _slugify_model_display(disp_clean)
+                if disp_slug:
+                    accepted_lower.add(disp_slug)
+
+        # Optional accept_any_model_name opt-in (default False).
+        accept_any = bool(self.config.accept_any_model_name)
+        if not accept_any:
+            if isinstance(raw_cfg.get("accept_any_model_name"), bool) and raw_cfg["accept_any_model_name"]:
+                accept_any = True
+            elif isinstance(srv_sec.get("accept_any_model_name"), bool) and srv_sec["accept_any_model_name"]:
+                accept_any = True
+            elif self._server_settings_accept_any_model_name is True:
+                accept_any = True
+            elif _parse_bool_env(os.environ.get("MAYA_ACCEPT_ANY_MODEL_NAME")) is True:
+                accept_any = True
+
+        return {
+            "advertised_ids": tuple(advertised),
+            "primary_model_name": primary_model_name,
+            "configured_aliases": configured_aliases,
+            "accepted_exact_lower": frozenset(accepted_lower),
+            "accept_any": accept_any,
+        }
+
+    def resolve_response_model_name(self, requested_model: Any, *, fallback_model_id: str) -> str:
+        """Return the model string to report in API responses while keeping snapshot[4] canonical."""
+        if isinstance(requested_model, str):
+            req_m = requested_model.strip()
+            if req_m and req_m.lower() != "default":
+                if req_m.lower() == fallback_model_id.lower():
+                    return fallback_model_id
+                return req_m
+        naming = self._active_model_naming_state(active_model_id=fallback_model_id)
+        return str(naming["primary_model_name"] or fallback_model_id)
+
     def acquire_runtime_snapshot(
         self,
         requested_model: Any = None,
@@ -9474,9 +9984,26 @@ class MayaHTTPServer(ThreadingHTTPServer):
                 engine_info=_capture_engine_info(self.engine),
             )
         if requested_model is not None and str(requested_model).strip():
-            req_m = str(requested_model).strip()
+            req_raw = str(requested_model).strip()
+            req_m = _sanitize_model_alias(req_raw)
             active_m = snap[4]
-            if req_m != active_m and req_m.lower() not in ("default", active_m.lower()):
+            if req_m is None:
+                raise BadRequestError(
+                    f"requested model {req_raw!r} does not match active loaded model {active_m!r}"
+                )
+            req_low = req_m.lower()
+            naming = self._active_model_naming_state(active_model_id=active_m)
+            matched = (
+                req_m == active_m
+                or req_low in naming["accepted_exact_lower"]
+                or bool(naming["accept_any"])
+            )
+            if not matched:
+                active_canon = _canonicalize_model_request_slug(active_m) or active_m.lower()
+                req_canon = _canonicalize_model_request_slug(req_m)
+                if req_canon is not None and req_canon == active_canon:
+                    matched = True
+            if not matched:
                 raise BadRequestError(
                     f"requested model {req_m!r} does not match active loaded model {active_m!r}"
                 )
@@ -9593,12 +10120,16 @@ def create_server(
     active_config_file: str | None = None,
     require_control_session: bool = True,
     initial_spec: ModelRuntimeSpec | None = None,
+    model_name: str | None = None,
+    api_aliases: Sequence[str] | None = None,
+    accept_any_model_name: bool = False,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> MayaHTTPServer:
     """Convenience factory creating a ``MayaHTTPServer``."""
     if maya_version is None or not str(maya_version).strip():
         from .. import __version__ as _app_ver
 
-        eff_maya_version = str(_app_ver or "2.0.4").strip() or "2.0.4"
+        eff_maya_version = str(_app_ver or "2.0.5").strip() or "2.0.5"
     else:
         eff_maya_version = str(maya_version).strip()
     cfg = ServeConfig(
@@ -9630,6 +10161,10 @@ def create_server(
         maya_version=eff_maya_version,
         active_config_file=active_config_file,
         require_control_session=require_control_session,
+        model_name=model_name,
+        api_aliases=tuple(api_aliases or ()),
+        accept_any_model_name=bool(accept_any_model_name),
+        allowed_hosts=tuple(allowed_hosts or ()),
     )
     return MayaHTTPServer(
         engine,

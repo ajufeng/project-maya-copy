@@ -2743,9 +2743,9 @@ void test_w4_b10_q8s512_byte_exact_and_sweep() {
 
         comm_auto.all_reduce(c_in, d_out, 16384u);
         const auto lc_rs = comm_auto.last_call();
-        check(lc_rs.algo == maya::tp::ExecutedAlgo::P2pRsAg && lc_rs.peer_wire_bytes == 3ull * 3ull * 16384ull * 2ull &&
+        check(lc_rs.algo == maya::tp::ExecutedAlgo::P2pRsAg && lc_rs.peer_wire_bytes == 2ull * 3ull * 16384ull * 2ull &&
                   comm_auto.stats().rs_ag_calls == 1u && comm_auto.alloc_generation() == 2u,
-              "W4/W5 Auto 16384 selects P2pRsAg, increments alloc_generation on lazy d_rs_recv alloc");
+              "W4/W5 Auto 16384 selects BF16 P2pRsAg (2*(n-1)*bf16_bytes), increments alloc_generation on lazy d_rs_recv alloc");
 
         comm_auto.all_reduce(c_in, d_out, 16384u, c_res);
         const auto lc_res = comm_auto.last_call();
@@ -3399,8 +3399,8 @@ void test_j01_j02_j13_b06_b08_b09_predicates_and_emu_mla() {
     // J01 & J02: Exact Volta MLA SMEM sizes, 32-byte alignment, and eligibility predicate truth table (incl. B06 upper PTX bound).
     constexpr size_t hy4_lds   = q4k_hy4_mla_volta_tc_lds();
     constexpr size_t glm53_lds = q4a_glm53_mla_volta_tc_lds();
-    check(hy4_lds == 79040u && (hy4_lds % 32u) == 0u && glm53_lds == 27776u && (glm53_lds % 32u) == 0u,
-          "J01/J02 exact Volta MLA SMEM sizes (hy4=79040B, glm53=27776B) and 32B WMMA alignment");
+    check(hy4_lds == 79040u && (hy4_lds % 32u) == 0u && glm53_lds == 37120u && (glm53_lds % 32u) == 0u,
+          "J01/J02 exact Volta MLA SMEM sizes (hy4=79040B, glm53=37120B) and 32B WMMA alignment");
 
     const bool elig_ok =
         q4k_hy4_mla_volta_tc_eligible(70, 70, 70, true, false, 98304u, 0u, hy4_lds) &&
@@ -5687,10 +5687,10 @@ void test_r7_closure_discriminators() {
               "A03 unknown remote writer keeps proof_missing permanent hold (reclaim returns 0 without local-fence downgrade)");
     }
 
-    // R7-3. B04 (P1!): Unsupported native peer atomic link skips ALL remote CAS & competing atomic add/swap probes
-    //       cleanly while preserving independent copy_push/copy_pull/copy_d2d/host_vis evidence!
-    //       P6-HF1 (Fix 3): When Access==1 and NativeAtomic==0, plain kernel P2P read/write + ordered_store_ok
-    //       authorizes P2pA2aDirect with non-atomic 2PC, bar_ready, device_sync_ready, and bounded fault latching!
+    // R7-3. B04 + #1890 consumer PCIe/PCH safety contract:
+    //       Unsupported native peer atomic link skips ALL remote CAS, cross-BAR1 kernel reads,
+    //       non-posted DMA pulls, and host-mapped ack spins, keeping ONLY posted-write copy_push_ok
+    //       evidence and selecting P2pA2aCopy (never P2pA2aDirect / non-atomic 2PC / spin barriers).
     {
         q4g_peer_invalidate_all();
         maya::tp::q4g_tp_test_set_force_unsupported_atomic_link(true);
@@ -5699,15 +5699,14 @@ void test_r7_closure_discriminators() {
         const uint64_t atom1 = maya::tp::q4g_tp_test_atomic_probe_launch_count();
         q4g_peer_edge_caps ec{};
         const bool have_ec = q4g_peer_get_edge(0, 1, ec);
-        const bool p2p_direct_ok = comm_noatom.full_p2p_mesh() &&
-                                   comm_noatom.effective_mode() == maya::tp::AllReduceMode::P2pA2aDirect &&
-                                   comm_noatom.uses_non_atomic_2pc();
-        comm_noatom.test_enable_graph_barrier_emu();
-        comm_noatom.test_enable_device_sync_emu();
-        const bool bar_and_sync_ok = comm_noatom.supports_graph_barrier() &&
-                                     comm_noatom.supports_rank_device_sync(1024u);
+        const bool p2p_copy_safe_ok = !comm_noatom.full_p2p_mesh() &&
+                                      comm_noatom.full_p2p_copy_mesh() &&
+                                      comm_noatom.effective_mode() == maya::tp::AllReduceMode::P2pA2aCopy &&
+                                      !comm_noatom.uses_non_atomic_2pc() &&
+                                      !comm_noatom.supports_graph_barrier() &&
+                                      !comm_noatom.supports_rank_device_sync(1024u);
 
-        // Verify non-atomic 2PC agreement (non_atomic_2pc=1): healthy commit + timeout abort + fault latch!
+        // Verify standalone non-atomic 2PC device helper (q4k_tp_2pc_agree_lane0) remains functional.
         uint64_t na_votes[q4k_tp_2pc_slots * q4k_tp_max_ranks]{};
         uint64_t na_decs[q4k_tp_2pc_slots]{};
         uint64_t na_acks[q4k_tp_2pc_slots * q4k_tp_max_ranks]{};
@@ -5748,11 +5747,11 @@ void test_r7_closure_discriminators() {
         maya::tp::q4g_tp_test_set_force_unsupported_atomic_link(false);
         q4g_peer_invalidate_all();
         check(atom1 == atom0 && have_ec && !ec.native_atomic_supported && !ec.cas_arb_ok && !ec.ordered_sig_ok &&
-                  ec.ordered_store_ok && ec.copy_ok && ec.copy_push_ok && ec.copy_pull_ok &&
-                  ec.copy_d2d_pull_ok && ec.host_vis_ok,
-              "B04 unsupported native atomic link launches 0 remote CAS/atomic probes while preserving copy & host-vis evidence");
-        check(p2p_direct_ok && bar_and_sync_ok && na_commit_ok && na_timeout_abort_ok,
-              "P6-HF1 Fix3: Access=1 NativeAtomic=0 authorizes P2pA2aDirect, graph barrier, device sync & bounded non-atomic 2PC fault latch");
+                  !ec.ordered_store_ok && !ec.kernel_read_ok && !ec.kernel_write_ok && ec.copy_ok && ec.copy_push_ok &&
+                  !ec.copy_pull_ok && !ec.copy_d2d_pull_ok && !ec.host_vis_ok,
+              "B04/#1890 unsupported native atomic link launches 0 atomic/read/pull/host-spin probes and keeps posted copy_push_ok");
+        check(p2p_copy_safe_ok && na_commit_ok && na_timeout_abort_ok,
+              "#1890: Access=1 NativeAtomic=0 selects posted-write P2pA2aCopy (no direct/2PC/spin barriers)");
     }
 
     // R7-4. B05 (P1!): Foreign thread & stale group_gen submissions rejected BEFORE SetDevice, StreamIsCapturing,

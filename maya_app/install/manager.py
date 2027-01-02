@@ -1130,6 +1130,7 @@ def atomic_write_json(
 
 MAX_ARCHIVE_MEMBERS: int = 4096
 MAX_ARCHIVE_UNCOMPRESSED_BYTES: int = 2 * 1024 * 1024 * 1024
+MAX_BUNDLE_UNCOMPRESSED_BYTES: int = 8 * 1024 * 1024 * 1024
 _WINDOWS_RESERVED_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL",
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -1172,9 +1173,10 @@ def _preflight_archive_entries(
     entries: Sequence[Tuple[str, bool, int]],
     *,
     max_members: int = MAX_ARCHIVE_MEMBERS,
-    max_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+    max_bytes: Optional[int] = None,
 ) -> None:
     """Validate member count, byte budget, duplicate/case collisions (files AND dirs), and file/dir conflicts."""
+    eff_max_bytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES if max_bytes is None else max_bytes
     if len(entries) > max_members:
         raise InstallError(f"archive exceeds maximum member count ({len(entries)} > {max_members})")
     seen_exact_files: set[str] = set()
@@ -1189,8 +1191,8 @@ def _preflight_archive_entries(
         if declared_size < 0:
             raise InstallError(f"negative member size in archive: {raw_name!r}")
         total_bytes += declared_size
-        if total_bytes > max_bytes:
-            raise InstallError(f"archive exceeds maximum uncompressed byte cap ({total_bytes} > {max_bytes})")
+        if total_bytes > eff_max_bytes:
+            raise InstallError(f"archive exceeds maximum uncompressed byte cap ({total_bytes} > {eff_max_bytes})")
         parts = _normalize_archive_member_parts(raw_name)
         if not parts:
             continue
@@ -1319,17 +1321,25 @@ def _preflight_zip_file(
     zf: zipfile.ZipFile,
     *,
     max_members: int = MAX_ARCHIVE_MEMBERS,
-    max_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+    max_bytes: Optional[int] = None,
     budget: Optional[_ArchiveBudget] = None,
     charge_budget: bool = True,
+    check_budget_bytes: bool = True,
 ) -> List[zipfile.ZipInfo]:
     """Stream-check zip member limits and run full archive preflight BEFORE reading any member.
 
     Set ``charge_budget=False`` for validation-only preflight passes that are immediately followed
     by ``_safe_extract_archive`` on the same archive so members are never double-charged (N17).
+    Set ``check_budget_bytes=False`` for outer offline bundle preflight so unselected archived
+    members that are only stream-verified do not count against the extraction byte budget.
     """
+    cap_bytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES if max_bytes is None else max_bytes
     eff_max_members = min(max_members, budget.remaining_members()) if budget is not None else max_members
-    eff_max_bytes = min(max_bytes, budget.remaining_bytes()) if budget is not None else max_bytes
+    eff_max_bytes = (
+        min(cap_bytes, budget.remaining_bytes())
+        if (budget is not None and check_budget_bytes)
+        else cap_bytes
+    )
     infos: List[zipfile.ZipInfo] = []
     preflight_list: List[Tuple[str, bool, int]] = []
     for info in zf.infolist():
@@ -1379,17 +1389,18 @@ def _safe_extract_archive(
     dest_dir: Path,
     *,
     max_members: int = MAX_ARCHIVE_MEMBERS,
-    max_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+    max_bytes: Optional[int] = None,
     budget: Optional[_ArchiveBudget] = None,
 ) -> None:
     """Preflight and safely extract a ``.zip`` or ``.tar*`` archive into ``dest_dir`` under bounded shared budget (P1-S4)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    cap_bytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES if max_bytes is None else max_bytes
     eff_max_members = min(max_members, budget.remaining_members()) if budget is not None else max_members
-    eff_max_bytes = min(max_bytes, budget.remaining_bytes()) if budget is not None else max_bytes
+    eff_max_bytes = min(cap_bytes, budget.remaining_bytes()) if budget is not None else cap_bytes
     if zipfile.is_zipfile(archive_path):
         _preflight_zip_eocd(archive_path, max_members=eff_max_members)
         with zipfile.ZipFile(archive_path, "r") as zf:
-            infos = _preflight_zip_file(zf, max_members=max_members, max_bytes=max_bytes, budget=budget)
+            infos = _preflight_zip_file(zf, max_members=max_members, max_bytes=cap_bytes, budget=budget)
             total_written = 0
             for info in infos:
                 target = _safe_extract_member_path(dest_dir, info.filename)
@@ -1397,7 +1408,11 @@ def _safe_extract_archive(
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                rem = budget.remaining_bytes() if budget is not None else (eff_max_bytes - total_written)
+                rem = (
+                    min(eff_max_bytes - total_written, budget.remaining_bytes())
+                    if budget is not None
+                    else (eff_max_bytes - total_written)
+                )
                 with zf.open(info, "r") as src, target.open("xb") as dst:
                     wrote = _stream_copy_bounded(
                         src, dst, remaining_budget=rem, label=info.filename
@@ -1450,7 +1465,11 @@ def _safe_extract_archive(
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise InstallError(f"cannot read tar member {member.name!r}")
-                rem = budget.remaining_bytes() if budget is not None else (eff_max_bytes - total_written)
+                rem = (
+                    min(eff_max_bytes - total_written, budget.remaining_bytes())
+                    if budget is not None
+                    else (eff_max_bytes - total_written)
+                )
                 with extracted, target.open("xb") as dst:
                     wrote = _stream_copy_bounded(
                         extracted, dst, remaining_budget=rem, label=member.name
@@ -6078,6 +6097,64 @@ class InstallManager:
             return False
 
     @staticmethod
+    def _is_supported_intel_sycl_gpu(device_id: Optional[str], name: str = "") -> bool:
+        """Return True only for Intel Arc / XMX GPUs supported by the SYCL pack.
+
+        Excludes legacy and non-Arc Intel iGPUs (such as UHD Graphics 770, HD Graphics,
+        Iris Xe, and non-XMX Meteor Lake / Arrow Lake-S integrated graphics) from
+        auto-selecting the ``sycl`` pack. Explicit ``--packs sycl`` / ``--backend sycl``
+        selection bypasses host auto-detection and remains unaffected.
+        """
+        did_int: Optional[int] = None
+        if device_id:
+            try:
+                did_int = int(str(device_id).strip().lower().removeprefix("0x"), 16)
+            except ValueError:
+                did_int = None
+
+        if did_int is not None:
+            # Known Intel Arc / XMX GPU families:
+            # - 0x5690..0x56CF: Arc Alchemist discrete (DG2 / Xe-HPG) and Data Center Flex
+            # - 0xE200..0xE2FF: Arc Battlemage discrete (BMG / Xe2-HPG)
+            # - 0x0BD0..0x0BDF: Data Center GPU Max (Ponte Vecchio / Xe-HPC)
+            # - 0x6400..0x64FF: Lunar Lake Arc 140V/130V (Xe2-LPG with XMX)
+            # - 0x7D51, 0x7DD1: Arrow Lake-H Arc 140T/130T (Xe-LPG+ with XMX)
+            # - 0xB080..0xB0BF: Panther Lake (Xe3 with XMX)
+            if (
+                0x5690 <= did_int <= 0x56CF
+                or 0xE200 <= did_int <= 0xE2FF
+                or 0x0BD0 <= did_int <= 0x0BDF
+                or 0x6400 <= did_int <= 0x64FF
+                or did_int in (0x7D51, 0x7DD1)
+                or 0xB080 <= did_int <= 0xB0BF
+            ):
+                return True
+
+            # Known non-XMX Meteor Lake / Arrow Lake-S / legacy Intel iGPUs (some
+            # Meteor Lake SKUs report "Intel(R) Arc(TM) Graphics" without XMX).
+            if (
+                did_int in (0x7D40, 0x7D41, 0x7D45, 0x7D55, 0x7D60, 0x7D67, 0x7DD5)
+                or 0x4600 <= did_int <= 0x46FF
+                or 0xA700 <= did_int <= 0xA7FF
+                or 0x9A00 <= did_int <= 0x9AFF
+                or 0x4900 <= did_int <= 0x490F
+                or 0x4C00 <= did_int <= 0x4CFF
+                or 0x9B00 <= did_int <= 0x9BFF
+                or 0x3E00 <= did_int <= 0x3EFF
+                or 0x8A00 <= did_int <= 0x8AFF
+                or 0x5900 <= did_int <= 0x59FF
+                or 0x1900 <= did_int <= 0x19FF
+            ):
+                return False
+
+        low_name = str(name or "").strip().lower()
+        if not low_name:
+            return False
+        if re.search(r"\b(?:uhd|hd|iris|gma)\b", low_name):
+            return False
+        return bool(re.search(r"\b(?:arc|data center gpu)\b", low_name))
+
+    @staticmethod
     def _detect_gpu_adapters() -> list[str]:
         """Avoid loading unrelated driver libraries. The native probe decides usability."""
         vendors = {"10de": "cuda", "1002": "hip", "8086": "sycl"}
@@ -6087,22 +6164,40 @@ class InstallManager:
                 powershell = system / "System32/WindowsPowerShell/v1.0/powershell.exe"
                 result = subprocess.run(
                     [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-                     "(Get-CimInstance Win32_VideoController -ErrorAction Stop).PNPDeviceID"],
+                     "Get-CimInstance Win32_VideoController -ErrorAction Stop | "
+                     "ForEach-Object { [string]$_.PNPDeviceID + [char]9 + [string]$_.Name }"],
                     capture_output=True, text=True, timeout=5, check=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                ids = re.findall(r"PCI\\VEN_([0-9a-f]{4})", result.stdout.lower(), re.I)
+                ids = []
+                for line in result.stdout.splitlines():
+                    pnp, _, name = line.partition("\t")
+                    match = re.search(r"pci\\ven_([0-9a-f]{4})(?:&dev_([0-9a-f]{4}))?", pnp, re.I)
+                    if not match:
+                        continue
+                    vid = match.group(1).lower()
+                    did = match.group(2).lower() if match.group(2) else None
+                    if vid == "8086" and not InstallManager._is_supported_intel_sycl_gpu(did, name):
+                        continue
+                    ids.append(vid)
             else:
                 ids = []
                 for dev in Path("/sys/bus/pci/devices").iterdir():
                     if not (dev / "class").read_text().strip().startswith("0x03"):
                         continue
                     vid = (dev / "vendor").read_text().strip().lower().removeprefix("0x")
-                    if vid == "8086" and not any(
-                        os.access(Path("/dev/dri") / node.name, os.R_OK | os.W_OK)
-                        for node in (dev / "drm").glob("renderD*")
-                    ):
-                        continue
+                    if vid == "8086":
+                        if not any(
+                            os.access(Path("/dev/dri") / node.name, os.R_OK | os.W_OK)
+                            for node in (dev / "drm").glob("renderD*")
+                        ):
+                            continue
+                        try:
+                            did = (dev / "device").read_text().strip().lower().removeprefix("0x")
+                        except OSError:
+                            did = None
+                        if not InstallManager._is_supported_intel_sycl_gpu(did):
+                            continue
                     ids.append(vid)
         except (OSError, subprocess.SubprocessError, UnicodeError):
             ids = []
@@ -6547,7 +6642,11 @@ class InstallManager:
         stage_dir = self.releases_root / f".stage-rel-{rel_ver}-{secrets.token_hex(6)}"
         probe_out = ""
         final_rel_dir: Optional[Path] = None
-        budget = archive_budget if archive_budget is not None else _ArchiveBudget()
+        budget = (
+            archive_budget
+            if archive_budget is not None
+            else _ArchiveBudget(max_bytes=MAX_BUNDLE_UNCOMPRESSED_BYTES)
+        )
         eff_native_mod_check = (
             bool(run_native_module_check)
             if run_native_module_check is not None
@@ -9312,11 +9411,16 @@ class InstallManager:
         if not bundle_path.is_file() or bundle_path.is_symlink() or not zipfile.is_zipfile(bundle_path):
             raise BundleError(f"invalid offline bundle zip: {bundle_path}")
 
-        shared_budget = _ArchiveBudget()
+        shared_budget = _ArchiveBudget(max_bytes=MAX_BUNDLE_UNCOMPRESSED_BYTES)
         _preflight_zip_eocd(bundle_path, max_members=shared_budget.max_members)
 
         with zipfile.ZipFile(bundle_path, "r") as zf:
-            infos = _preflight_zip_file(zf, budget=shared_budget)
+            infos = _preflight_zip_file(
+                zf,
+                max_bytes=MAX_BUNDLE_UNCOMPRESSED_BYTES,
+                budget=shared_budget,
+                check_budget_bytes=False,
+            )
             info_by_name = {info.filename: info for info in infos}
             sel = self._resolve_bundle_manifest_selection(
                 zf,
@@ -9371,16 +9475,17 @@ class InstallManager:
                 if verify_member_digests:
                     h = hashlib.sha256()
                     total_read = 0
+                    member_cap = min(MAX_ARCHIVE_UNCOMPRESSED_BYTES, shared_budget.remaining_bytes())
                     with zf.open(info_by_name[arcname], "r") as src:
                         while True:
                             chunk = src.read(65536)
                             if not chunk:
                                 break
                             total_read += len(chunk)
-                            if total_read > shared_budget.remaining_bytes():
-                                raise BundleError(f"bundle member {arcname!r} exceeds archive extraction budget")
                             if exp_size is not None and total_read > exp_size:
                                 raise BundleError(f"bundle member {arcname!r} exceeds signed size {exp_size}")
+                            if total_read > member_cap:
+                                raise BundleError(f"bundle member {arcname!r} exceeds archive extraction budget")
                             h.update(chunk)
                     shared_budget.charge_bytes(total_read)
                     if exp_size is not None and total_read != exp_size:
@@ -9444,11 +9549,16 @@ class InstallManager:
             raise BundleError(f"invalid offline bundle zip: {bundle_path}")
 
         pre_active_snapshot = self._snapshot_active_generation()
-        shared_budget = _ArchiveBudget()
+        shared_budget = _ArchiveBudget(max_bytes=MAX_BUNDLE_UNCOMPRESSED_BYTES)
         _preflight_zip_eocd(bundle_path, max_members=shared_budget.max_members)
 
         with zipfile.ZipFile(bundle_path, "r") as zf:
-            infos = _preflight_zip_file(zf, budget=shared_budget)
+            infos = _preflight_zip_file(
+                zf,
+                max_bytes=MAX_BUNDLE_UNCOMPRESSED_BYTES,
+                budget=shared_budget,
+                check_budget_bytes=False,
+            )
             info_by_name = {info.filename: info for info in infos}
             sel = self._resolve_bundle_manifest_selection(
                 zf,
@@ -9502,9 +9612,12 @@ class InstallManager:
                     )
 
             # N19: Whole-bundle cryptographic byte verification of EVERY archived member on the SAME open ZIP
-            # BEFORE accepting selection or extracting/promoting! Unselected archived members (such as older
-            # versions in a legacy multi-version bundle) are streamed, verified, and charged ONCE here; selected
-            # members are extracted, verified, and charged ONCE in _extract_and_verify_item below!
+            # BEFORE accepting selection or extracting/promoting! Unselected archived members (such as
+            # unselected packs or older versions in a legacy multi-version bundle) are streamed and verified
+            # ONCE here against an independent verification cap without charging the extraction budget;
+            # selected members are extracted, verified, and charged ONCE in _extract_and_verify_item below!
+            verify_bytes_used = 0
+            verify_max_bytes = MAX_BUNDLE_UNCOMPRESSED_BYTES
             for _akind, _aid, _aver, _aart, _aidx in all_archived_items:
                 _a_arc = _aart.get("arcname")
                 if not isinstance(_a_arc, str) or _a_arc not in info_by_name:
@@ -9518,6 +9631,10 @@ class InstallManager:
                     if isinstance(_a_signed_size, int) and not isinstance(_a_signed_size, bool) and _a_signed_size > 0
                     else None
                 )
+                _a_member_cap = min(
+                    MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+                    max(0, verify_max_bytes - verify_bytes_used),
+                )
                 _ah = hashlib.sha256()
                 _a_read = 0
                 with zf.open(info_by_name[_a_arc], "r") as _asrc:
@@ -9526,12 +9643,12 @@ class InstallManager:
                         if not _achunk:
                             break
                         _a_read += len(_achunk)
-                        if _a_read > shared_budget.remaining_bytes():
-                            raise BundleError(f"bundle member {_a_arc!r} exceeds archive extraction budget")
                         if _a_exp_size is not None and _a_read > _a_exp_size:
                             raise BundleError(f"bundle member {_a_arc!r} exceeds signed size {_a_exp_size}")
+                        if _a_read > _a_member_cap:
+                            raise BundleError(f"bundle member {_a_arc!r} exceeds archive verification budget")
                         _ah.update(_achunk)
-                shared_budget.charge_bytes(_a_read)
+                verify_bytes_used += _a_read
                 if _a_exp_size is not None and _a_read != _a_exp_size:
                     raise BundleError(
                         f"bundle member {_a_arc!r} size mismatch: expected {_a_exp_size}, got {_a_read}"
@@ -9573,7 +9690,7 @@ class InstallManager:
                             written = _stream_copy_bounded(
                                 src,
                                 dst,
-                                remaining_budget=shared_budget.remaining_bytes(),
+                                remaining_budget=min(MAX_ARCHIVE_UNCOMPRESSED_BYTES, shared_budget.remaining_bytes()),
                                 label=arcname,
                                 expected_exact_size=exp_exact_size,
                             )

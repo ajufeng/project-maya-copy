@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_moe.cpp - the SYCL launchers of the MoE kernels (gpu/q4k_moe.h, docs/maya-core/GPU_DESIGN.md 4.7, row G7 of
@@ -43,6 +45,7 @@ constexpr int q4s_moe_nt       = 256;
 constexpr int q4s_moe_small_nt = 64;
 
 template <int NT> void q4s_router_t(sycl::queue & q, const q4a_router & a) {
+    q4s_check_kernel_once<q4s_k_router<NT>>(q, (size_t) NT, "q4k_router");
     const size_t lds_bytes = q4a_router_lds(NT, a.ne, a.k0, a.n_groups);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
@@ -54,6 +57,7 @@ template <int NT> void q4s_router_t(sycl::queue & q, const q4a_router & a) {
 }
 
 template <int NT, uint32_t TYPE> void q4s_moe_up_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_up<NT, TYPE>>(q, (size_t) NT, "q4k_moe_up");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_up<NT, TYPE>>(
@@ -65,6 +69,7 @@ template <int NT, uint32_t TYPE> void q4s_moe_up_t(sycl::queue & q, const q4a_mo
 }
 
 template <int NT, uint32_t TYPE> void q4s_moe_down_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_down<NT, TYPE>>(q, (size_t) NT, "q4k_moe_down");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_down<NT, TYPE>>(
@@ -76,6 +81,7 @@ template <int NT, uint32_t TYPE> void q4s_moe_down_t(sycl::queue & q, const q4a_
 }
 
 template <int NT, uint32_t TYPE> void q4s_moe_up_slots_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_up_slots<NT, TYPE>>(q, (size_t) NT, "q4k_moe_up_slots");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_up_slots<NT, TYPE>>(
@@ -87,6 +93,7 @@ template <int NT, uint32_t TYPE> void q4s_moe_up_slots_t(sycl::queue & q, const 
 }
 
 template <int NT, uint32_t TYPE> void q4s_moe_down_slots_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_down_slots<NT, TYPE>>(q, (size_t) NT, "q4k_moe_down_slots");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_down_slots<NT, TYPE>>(
@@ -98,6 +105,7 @@ template <int NT, uint32_t TYPE> void q4s_moe_down_slots_t(sycl::queue & q, cons
 }
 
 template <int NT, uint32_t TYPE> void q4s_moe_down_slots_direct_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_down_slots_direct<NT, TYPE>>(q, (size_t) NT, "q4k_moe_down_slots_direct");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_down_slots_direct<NT, TYPE>>(
@@ -109,6 +117,7 @@ template <int NT, uint32_t TYPE> void q4s_moe_down_slots_direct_t(sycl::queue & 
 }
 
 template <int NT> void q4s_moe_count_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_count<NT>>(q, (size_t) NT, "q4k_moe_count");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_count<NT>>(q4s_range((size_t) a.T, 1, 1, (size_t) NT),
@@ -119,6 +128,7 @@ template <int NT> void q4s_moe_count_t(sycl::queue & q, const q4a_moe & a) {
 }
 
 template <int NT> void q4s_moe_scan_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_scan<NT>>(q, (size_t) NT, "q4k_moe_scan");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(q4k_moe_scan_lds(NT)), h);
         h.parallel_for<q4s_k_moe_scan<NT>>(q4s_range(1, 1, 1, (size_t) NT),
@@ -129,6 +139,7 @@ template <int NT> void q4s_moe_scan_t(sycl::queue & q, const q4a_moe & a) {
 }
 
 template <int NT> void q4s_moe_fill_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_fill<NT>>(q, (size_t) NT, "q4k_moe_fill");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_fill<NT>>(q4s_range((size_t) a.T, 1, 1, (size_t) NT),
@@ -139,6 +150,7 @@ template <int NT> void q4s_moe_fill_t(sycl::queue & q, const q4a_moe & a) {
 }
 
 template <int NT> void q4s_moe_combine_t(sycl::queue & q, const q4a_moe & a) {
+    q4s_check_kernel_once<q4s_k_moe_combine<NT>>(q, (size_t) NT, "q4k_moe_combine");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(0), h);
         h.parallel_for<q4s_k_moe_combine<NT>>(

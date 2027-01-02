@@ -268,6 +268,7 @@ struct DSparkTensorEntry {
 
 struct DSparkXs2Config {
     uint32_t block_size = 6;
+    bool block_size_from_file = false;
     int32_t noise_token_id = -1;
     uint32_t markov_rank = 256;
     uint32_t num_layers = 0;

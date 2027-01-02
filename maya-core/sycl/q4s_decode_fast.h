@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // sycl/q4s_decode_fast.h - SYCL launchers for the portable T = 1..8 fast decode kernels
@@ -22,6 +24,8 @@ void q4s_hc_combine_norm(sycl::queue & q, const q4a_hc_combine & c, const q4a_no
 
 bool q4s_hc_up_mix_q4k_supported(const q4a_hc_mix & a);
 void q4s_hc_up_mix_q4k(sycl::queue & q, const q4a_hc_mix & a);
+bool q4s_hc_up_mix_q6k_supported(const q4a_hc_mix & a);
+void q4s_hc_up_mix_q6k(sycl::queue & q, const q4a_hc_mix & a);
 
 bool q4s_gdn_fast_supported(const q4a_gdn & a);
 void q4s_gdn_step_t1(sycl::queue & q, const q4a_gdn & a);
@@ -48,6 +52,9 @@ void q4s_moef_q4k_down(sycl::queue & q, const q4a_moe & a);
 
 bool q4s_moef_iq_up_supported(const q4a_moe & a);
 void q4s_moef_iq_up(sycl::queue & q, const q4a_moe & a);
+
+bool q4s_moef_iq4_up_supported(const q4a_moe & a);
+void q4s_moef_iq4_up(sycl::queue & q, const q4a_moe & a);
 
 bool q4s_moef_iq_down_supported(const q4a_moe & a);
 void q4s_moef_iq_down(sycl::queue & q, const q4a_moe & a);

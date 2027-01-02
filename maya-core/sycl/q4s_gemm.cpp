@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Spec: docs/maya-core/spec/backend-table.md
 // Project Maya - Maya-Core
 //
 // q4s_gemm.cpp - the SYCL launchers of the GEMM kernels (gpu/q4k_gemm.h, docs/maya-core/GPU_DESIGN.md 4.3): the same
@@ -26,6 +28,7 @@ constexpr size_t q4s_gemm_f16_lds =
     (size_t) 2 * 64 * (Q4_GEMM_F16_R + 2) * sizeof(uint16_t) + (size_t) (2 * 64 + Q4_GEMM_NT) * sizeof(float);
 
 template <int NT, uint32_t TYPE> void q4s_gemm_tc(sycl::queue & q, const q4a_mm & a) {
+    q4s_check_kernel_once<q4s_k_gemm<NT, TYPE>>(q, NT, "q4k_gemm");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc  lds(q4s_lds_size(q4s_gemm_lds(a.w.n_in)), h);
         const size_t gx = (size_t) ((a.w.n_out + q4s_gemm_rows - 1) / q4s_gemm_rows);
@@ -38,6 +41,7 @@ template <int NT, uint32_t TYPE> void q4s_gemm_tc(sycl::queue & q, const q4a_mm 
 }
 
 template <int NT, uint32_t TYPE> void q4s_gemm_f16_tc(sycl::queue & q, const q4a_mm & a) {
+    q4s_check_kernel_once<q4s_k_gemm_f16<NT, TYPE>>(q, NT, "q4k_gemm_f16");
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc  lds(q4s_lds_size(q4s_gemm_f16_lds), h);
         const size_t gx = (size_t) ((a.w.n_out + q4s_gemm_big - 1) / q4s_gemm_big);

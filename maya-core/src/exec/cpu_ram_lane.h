@@ -238,6 +238,15 @@ public:
     uint64_t eval_cpu_experts_host(const ExpertPool &pool, const HybridMoEArgs &args,
                                    const float *h_x, float *h_out);
 
+    // Unified TP=2..8 host-side evaluation of RAM-tier experts owned across multiple per-rank
+    // ExpertPools in ONE 40-core NUMA 2-wave pass (1 activation pack, zero cross-rank pool contention,
+    // deterministic ascending expert-id weighted accumulation into h_out[0..T*E)).
+    uint64_t eval_cpu_experts_multi_pool_host(const std::vector<const ExpertPool *> &pools,
+                                              const std::vector<uint32_t> &groups,
+                                              const HybridMoEArgs &args,
+                                              const float *h_x, float *h_out,
+                                              const uint8_t *cpu_only_mask = nullptr);
+
     // NUMA-pinned multi-threaded AVX2/AVX-512 evaluation of cold routed EXL3 trellis experts
     // over h_x[T, E] -> accumulates weighted outputs deterministically into h_out[T, E].
     // Uses multi-core K-tile splitting for small cold sets (T=1 decode) and expert-level
@@ -323,6 +332,8 @@ private:
     std::vector<q4::cpu::HybridActPack> cpu_up_packs_;
     std::vector<q4::cpu::HybridActPack> cpu_up_packs_alt_;
     std::vector<q4::cpu::HybridActPack> cpu_dn_packs_;
+    q4::cpu::HybridActPack              cpu_full_x_pack_;
+    q4::cpu::HybridActPack              cpu_full_x_pack_alt_;
     std::unordered_map<const void *, int> ram_numa_cache_;
 
 #ifdef _MSC_VER
